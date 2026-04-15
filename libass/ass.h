@@ -219,6 +219,8 @@ int ass_library_version(void);
  * CORETEXT force a CoreText based font provider (OS X only)
  * DIRECTWRITE force a DirectWrite based font provider (Microsoft Win32 only)
  * FONTCONFIG force a Fontconfig based font provider
+ * ANDROIDFONTS force an Android system-font provider
+ * OHFONTS force an OHOS NativeDrawing font provider
  *
  * libass uses the best shaper available by default.
  */
@@ -229,6 +231,7 @@ typedef enum {
     ASS_FONTPROVIDER_FONTCONFIG,
     ASS_FONTPROVIDER_DIRECTWRITE,
     ASS_FONTPROVIDER_ANDROIDFONTS,
+    ASS_FONTPROVIDER_OHFONTS,
 } ASS_DefaultFontProvider;
 
 typedef enum {
