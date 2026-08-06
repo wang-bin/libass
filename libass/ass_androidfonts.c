@@ -24,12 +24,13 @@
 #include <stdlib.h>
 
 #include <ft2build.h>
+#include FT_FREETYPE_H
 #include FT_SFNT_NAMES_H
 #include FT_TRUETYPE_IDS_H
-#include FT_TYPE1_TABLES_H
 #include <android/log.h>
 
 #include "ass_androidfonts.h"
+#include "ass_face.h"
 #include "ass_fontselect.h"
 #include "ass_utils.h"
 
@@ -340,6 +341,7 @@ static void xml_free(struct xml_parser *p)
 #define ALOGD(fmt, ...) __android_log_print(ANDROID_LOG_DEBUG,   "libass", fmt, ##__VA_ARGS__)
 
 typedef struct af_private {
+    ASS_Library *library;
     int n_substitutions;
     ASS_FontMapping *substitutions;
 } ProviderPrivate;
@@ -347,31 +349,33 @@ typedef struct af_private {
 /************/
 
 typedef struct font_data_ft {
-    FT_Face face;
+    ASS_Face *face;
 } FontDataFT;
 
 static bool check_postscript_ft(void *data)
 {
     FontDataFT *fd = (FontDataFT *)data;
-    PS_FontInfoRec postscript_info;
-    return !FT_Get_PS_Font_Info(fd->face, &postscript_info);
+    return ass_face_is_postscript(fd->face);
 }
 
 static bool check_glyph_ft(void *data, uint32_t codepoint)
 {
     FontDataFT *fd = (FontDataFT *)data;
+    uint32_t index;
 
     if (!codepoint)
         return true;
 
-    return !!FT_Get_Char_Index(fd->face, codepoint);
+    index = ass_face_index_magic(fd->face, codepoint);
+    index = ass_face_get_char_index(fd->face, index);
+    return !!index;
 }
 
 static void destroy_font_ft(void *data)
 {
     FontDataFT *fd = (FontDataFT *)data;
 
-    FT_Done_Face(fd->face);
+    ass_face_done(fd->face);
     free(fd);
 }
 
@@ -461,11 +465,14 @@ static void free_extra_font_info(ASS_FontProviderMetaData *meta)
 
 /************/
 
-static void add_font(ASS_FontProvider *provider, ASS_FontProviderMetaData *meta, int index, char *path, FT_Library ftlibrary)
+static void add_font(ASS_Library *lib, ASS_FontProvider *provider,
+                     ASS_FontProviderMetaData *meta, int index, char *path,
+                     FT_Library ftlibrary)
 {
     int rc;
     FT_Face face;
     FontDataFT *ft;
+    ASS_Face *aface;
 
     if (!meta->families[0]) // TODO: don't skip fonts w/o family?
         return;
@@ -478,11 +485,17 @@ static void add_font(ASS_FontProvider *provider, ASS_FontProviderMetaData *meta,
         return;
     }
 
-    ass_charmap_magic(NULL, face);
-
     if (!get_extra_font_info(ftlibrary, face, meta)) {
         ALOGE("Error getting metadata for system font at '%s'", path);
         FT_Done_Face(face);
+        return;
+    }
+    FT_Done_Face(face);
+
+    aface = ass_face_ft_open(lib, ftlibrary, path, NULL, index);
+    if (!aface) {
+        ALOGE("Error creating ASS_Face for system font at '%s'", path);
+        free_extra_font_info(meta);
         return;
     }
 
@@ -490,14 +503,15 @@ static void add_font(ASS_FontProvider *provider, ASS_FontProviderMetaData *meta,
 
     if (ft == NULL) {
         free_extra_font_info(meta);
-        FT_Done_Face(face);
+        ass_face_done(aface);
         return;
     }
 
-    ft->face = face;
+    ft->face = aface;
 
     if (!ass_font_provider_add_font(provider, meta, path, index, ft)) {
         ALOGE("Failed to add system font at '%s'", path);
+        destroy_font_ft(ft);
     } else {
         //ALOGD("add font success!\n");
     }
@@ -505,7 +519,8 @@ static void add_font(ASS_FontProvider *provider, ASS_FontProviderMetaData *meta,
     free_extra_font_info(meta);
 }
 
-static void scan_fonts(ASS_FontProvider *provider, ProviderPrivate *af, FT_Library ftlib)
+static void scan_fonts(ASS_Library *lib, ASS_FontProvider *provider,
+                       ProviderPrivate *af, FT_Library ftlib)
 {
     ASS_FontProviderMetaData meta = {0};
     FILE *f = NULL;
@@ -562,7 +577,7 @@ static void scan_fonts(ASS_FontProvider *provider, ProviderPrivate *af, FT_Libra
                 } else {
                     // lol
                     //meta.width = strstr(path, "Condensed") == NULL ? FONT_WIDTH_NORMAL : FONT_WIDTH_CONDENSED;
-                    add_font(provider, &meta, index, path, ftlib);
+                    add_font(lib, provider, &meta, index, path, ftlib);
                     index = 0;
                 }
             } else if (!strcmp(t.tag.name, "alias")) {
@@ -589,7 +604,7 @@ static void scan_fonts(ASS_FontProvider *provider, ProviderPrivate *af, FT_Libra
             } else if (font_attr_read && !strcmp(t.attr.key, "weight")) {
                 meta.weight = atoi(t.attr.value);
             } else if (font_attr_read && !strcmp(t.attr.key, "style")) {
-                meta.style_flags = !strcmp(t.attr.value, "italic") ? FT_STYLE_FLAG_ITALIC : 0;
+                meta.style_flags = !strcmp(t.attr.value, "italic") ? ASS_STYLE_FLAG_ITALIC : 0;
             } else if (font_attr_read && !strcmp(t.attr.key, "index")) {
                 index = atoi(t.attr.value);
             } else if (alias_read && !strcmp(t.attr.key, "weight")) {
@@ -637,20 +652,24 @@ static ASS_FontProviderFuncs androidfonts_callbacks = {
 
 ASS_FontProvider *
 ass_androidfonts_add_provider(ASS_Library *lib, ASS_FontSelector *selector,
-                            const char *config, FT_Library ftlib)
+                            const char *config, void *ftlib)
 {
     ProviderPrivate *af = NULL;
     ASS_FontProvider *provider = NULL;
+
+    (void) config;
 
     af = calloc(1, sizeof(ProviderPrivate));
     if (af == NULL)
         return NULL;
 
+    af->library = lib;
+
     // create font provider
     provider = ass_font_provider_new(selector, &androidfonts_callbacks, af);
 
     // build database from system fonts
-    scan_fonts(provider, af, ftlib);
+    scan_fonts(lib, provider, af, ftlib);
 
     return provider;
 }

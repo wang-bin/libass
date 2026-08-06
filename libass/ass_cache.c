@@ -21,12 +21,11 @@
 #include "ass_compat.h"
 
 #include <inttypes.h>
-#include <ft2build.h>
-#include FT_OUTLINE_H
 #include <assert.h>
 
 #include "ass_utils.h"
 #include "ass_font.h"
+#include "ass_face.h"
 #include "ass_outline.h"
 #include "ass_cache.h"
 
@@ -290,7 +289,7 @@ const CacheDesc face_size_metrics_cache_desc = {
     .construct_func = ass_face_size_metrics_construct,
     .destruct_func = face_size_metrics_destruct,
     .key_size = sizeof(FaceSizeMetricsHashKey),
-    .value_size = sizeof(FT_Size_Metrics)
+    .value_size = sizeof(ASS_SizeMetrics)
 };
 
 
@@ -321,7 +320,7 @@ const CacheDesc glyph_metrics_cache_desc = {
     .construct_func = ass_glyph_metrics_construct,
     .destruct_func = glyph_metrics_destruct,
     .key_size = sizeof(GlyphMetricsHashKey),
-    .value_size = sizeof(FT_Glyph_Metrics)
+    .value_size = sizeof(ASS_GlyphMetrics)
 };
 
 
