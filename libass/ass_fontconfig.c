@@ -359,7 +359,7 @@ static ASS_FontProviderFuncs fontconfig_callbacks = {
 
 ASS_FontProvider *
 ass_fontconfig_add_provider(ASS_Library *lib, ASS_FontSelector *selector,
-                            const char *config, FT_Library ftlib)
+                            const char *config, void *ftlib)
 {
     int rc = FcResultNoMatch;
     ProviderPrivate *fc = NULL;

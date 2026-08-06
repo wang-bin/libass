@@ -53,6 +53,7 @@ libass_src = files(
     'ass_blur.c',
     'ass_cache.c',
     'ass_drawing.c',
+    'ass_face.c',
     'ass_filesystem.c',
     'ass_font.c',
     'ass_fontselect.c',
@@ -81,6 +82,8 @@ endif
 if coretext
     libass_src += src_coretext
 endif
+
+libass_src += files('ass_face_ft.c')
 
 if enable_asm
     asm_sources = []

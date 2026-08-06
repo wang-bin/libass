@@ -21,8 +21,11 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+
+#ifdef CONFIG_FREETYPE
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#endif
 
 typedef struct font_selector ASS_FontSelector;
 typedef struct font_info ASS_FontInfo;
@@ -30,6 +33,7 @@ typedef struct ass_font_stream ASS_FontStream;
 
 #include "ass_types.h"
 #include "ass.h"
+#include "ass_face.h"
 #include "ass_font.h"
 
 typedef struct font_provider ASS_FontProvider;
@@ -155,6 +159,11 @@ typedef char   *(*GetFallbackFunc)(void *priv,
                                    const char *family,
                                    uint32_t codepoint);
 
+/**
+ * Optional native face opener (e.g. CoreText).
+ */
+typedef ASS_Face *(*OpenFaceFunc)(void *font_priv, ASS_Library *lib, void *ftlib);
+
 typedef struct font_provider_funcs {
     GetDataFunc         get_data;               /* optional/mandatory */
     CheckPostscriptFunc check_postscript;       /* optional */
@@ -165,6 +174,7 @@ typedef struct font_provider_funcs {
     SubstituteFontFunc  get_substitutions;      /* optional */
     GetFallbackFunc     get_fallback;           /* optional */
     GetFontIndex        get_font_index;         /* optional */
+    OpenFaceFunc        open_face;              /* optional: native ASS_Face */
 } ASS_FontProviderFuncs;
 
 /*
@@ -205,7 +215,7 @@ struct ass_font_provider_meta_data {
     int n_family;       // Number of localized family names
     int n_fullname;     // Number of localized full names
 
-    FT_Long style_flags; // Computed from OS/2 table, or equivalent
+    int style_flags;    // Computed from OS/2 table, or equivalent (ASS_STYLE_FLAG_*)
     int weight;         // Font weight in TrueType scale, 100-900
                         // See FONT_WEIGHT_*
 
@@ -221,6 +231,7 @@ struct ass_font_stream {
     size_t  (*func)(void *font_priv, unsigned char *data,
                     size_t offset, size_t len);
     void *priv;
+    OpenFaceFunc open_face; /* optional */
 };
 
 
@@ -245,7 +256,7 @@ void ass_map_font(const ASS_FontMapping *map, int len, const char *name,
                   ASS_FontProviderMetaData *meta);
 
 ASS_FontSelector *
-ass_fontselect_init(ASS_Library *library, FT_Library ftlibrary, size_t *num_emfonts,
+ass_fontselect_init(ASS_Library *library, void *ftlibrary, size_t *num_emfonts,
                     const char *family, const char *path, const char *config,
                     ASS_DefaultFontProvider dfp);
 char *ass_font_select(ASS_FontSelector *priv,

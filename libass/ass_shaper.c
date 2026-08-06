@@ -22,14 +22,13 @@
 #include "ass_shaper.h"
 #include "ass_render.h"
 #include "ass_font.h"
+#include "ass_face.h"
 #include "ass_parse.h"
 #include "ass_cache.h"
 #include <limits.h>
 #include <stdbool.h>
-
-#include <ft2build.h>
-#include FT_FREETYPE_H
-#include FT_TRUETYPE_TABLES_H
+#include <stdlib.h>
+#include <string.h>
 enum {
     VERT = 0,
     VKNA,
@@ -189,34 +188,26 @@ static void set_run_features(ASS_Shaper *shaper, GlyphInfo *info)
 
 /**
  * \brief Update HarfBuzz's idea of font metrics
- * \param hb_font HarfBuzz font
- * \param face associated FreeType font face
  */
-static void update_hb_size(hb_font_t *hb_font, FT_Face face, FT_Size_Metrics *m)
+static void update_hb_size(hb_font_t *hb_font, ASS_Face *face, ASS_SizeMetrics *m)
 {
-    hb_font_set_scale (hb_font,
-            ((uint64_t) m->x_scale * (uint64_t) face->units_per_EM) >> 16,
-            ((uint64_t) m->y_scale * (uint64_t) face->units_per_EM) >> 16);
-    hb_font_set_ppem (hb_font, m->x_ppem, m->y_ppem);
+    int upem = ass_face_get_units_per_em(face);
+    hb_font_set_scale(hb_font,
+            ((uint64_t) m->x_scale * (uint64_t) upem) >> 16,
+            ((uint64_t) m->y_scale * (uint64_t) upem) >> 16);
+    hb_font_set_ppem(hb_font, m->x_ppem, m->y_ppem);
 }
 
 
 /*
  * Cached glyph metrics getters follow
- *
- * These functions replace HarfBuzz' standard FreeType font functions
- * and provide cached access to essential glyph metrics. This usually
- * speeds up shaping a lot. It also allows us to use custom load flags.
- *
  */
 
-static FT_Glyph_Metrics *
+static ASS_GlyphMetrics *
 get_cached_metrics(struct ass_shaper_metrics_data *metrics,
                    hb_codepoint_t unicode, hb_codepoint_t glyph)
 {
     bool rotate = false;
-    // if @font rendering is enabled and the glyph should be rotated,
-    // make cached_h_advance pick up the right advance later
     if (metrics->hash_key.font->desc.vertical && unicode >= VERTICAL_LOWER_BOUND)
         rotate = true;
 
@@ -226,7 +217,7 @@ get_cached_metrics(struct ass_shaper_metrics_data *metrics,
         .size = metrics->hash_key.size,
         .glyph_index = glyph,
     };
-    FT_Glyph_Metrics *val = ass_cache_get(metrics->metrics_cache, &key,
+    ASS_GlyphMetrics *val = ass_cache_get(metrics->metrics_cache, &key,
                                           rotate ? metrics : NULL);
     if (!val || val->width < 0)
         return NULL;
@@ -237,35 +228,26 @@ get_cached_metrics(struct ass_shaper_metrics_data *metrics,
 size_t ass_face_size_metrics_construct(void *key, void *value, void *priv)
 {
     FaceSizeMetricsHashKey *k = key;
-    FT_Size_Metrics *v = value;
+    ASS_SizeMetrics *v = value;
 
-    FT_Face face = k->font->faces[k->face_index];
-
+    ASS_Face *face = k->font->faces[k->face_index];
     ass_face_set_size(face, k->size);
-
-    memcpy(v, &face->size->metrics, sizeof(FT_Size_Metrics));
-
+    ass_face_get_size_metrics(face, v);
     return 1;
 }
 
 size_t ass_glyph_metrics_construct(void *key, void *value, void *priv)
 {
     GlyphMetricsHashKey *k = key;
-    FT_Glyph_Metrics *v = value;
+    ASS_GlyphMetrics *v = value;
 
-    int load_flags = FT_LOAD_DEFAULT | FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH
-        | FT_LOAD_IGNORE_TRANSFORM;
-
-    FT_Face face = k->font->faces[k->face_index];
-
+    ASS_Face *face = k->font->faces[k->face_index];
     ass_face_set_size(face, k->size);
 
-    if (FT_Load_Glyph(face, k->glyph_index, load_flags)) {
+    if (!ass_face_get_glyph_metrics(face, k->glyph_index, v)) {
         v->width = -1;
         return 1;
     }
-
-    memcpy(v, &face->glyph->metrics, sizeof(FT_Glyph_Metrics));
 
     if (priv)  // rotate
         v->horiAdvance = v->vertAdvance;
@@ -273,29 +255,11 @@ size_t ass_glyph_metrics_construct(void *key, void *value, void *priv)
     return 1;
 }
 
-static hb_blob_t*
+static hb_blob_t *
 get_reference_table(hb_face_t *hbface, hb_tag_t tag, void *font_data)
 {
-  FT_Face face = font_data;
-  FT_ULong len = 0;
-
-  if (FT_Load_Sfnt_Table(face, tag, 0, NULL, &len) != FT_Err_Ok)
-    return NULL;
-
-  char *buf = malloc(len);
-  if (!buf)
-    return NULL;
-
-  if (FT_Load_Sfnt_Table(face, tag, 0, (FT_Byte*)buf, &len) != FT_Err_Ok) {
-    free(buf);
-    return NULL;
-  }
-
-  hb_blob_t *blob = hb_blob_create(buf, len, HB_MEMORY_MODE_WRITABLE, buf, free);
-  if (len > 0 && hb_blob_is_immutable(blob))
-      free(buf);
-
-  return blob;
+    ASS_Face *face = font_data;
+    return ass_face_reference_table(face, tag);
 }
 
 static hb_bool_t
@@ -303,15 +267,14 @@ get_glyph_nominal(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
                   hb_codepoint_t *glyph, void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Face face = metrics_priv->hash_key.font->faces[metrics_priv->hash_key.face_index];
+    ASS_Face *face = metrics_priv->hash_key.font->faces[metrics_priv->hash_key.face_index];
 
-    *glyph = ass_font_index_magic(face, unicode);
+    *glyph = ass_face_index_magic(face, unicode);
     if (*glyph)
-        *glyph = FT_Get_Char_Index(face, *glyph);
+        *glyph = ass_face_get_char_index(face, *glyph);
     if (!*glyph)
         return false;
 
-    // rotate glyph advances for @fonts while we still know the Unicode codepoints
     get_cached_metrics(metrics_priv, unicode, *glyph);
     return true;
 }
@@ -321,15 +284,14 @@ get_glyph_variation(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
                     hb_codepoint_t variation, hb_codepoint_t *glyph, void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Face face = metrics_priv->hash_key.font->faces[metrics_priv->hash_key.face_index];
+    ASS_Face *face = metrics_priv->hash_key.font->faces[metrics_priv->hash_key.face_index];
 
-    *glyph = ass_font_index_magic(face, unicode);
+    *glyph = ass_face_index_magic(face, unicode);
     if (*glyph)
-        *glyph = FT_Face_GetCharVariantIndex(face, *glyph, variation);
+        *glyph = ass_face_get_char_variant_index(face, *glyph, variation);
     if (!*glyph)
         return false;
 
-    // rotate glyph advances for @fonts while we still know the Unicode codepoints
     get_cached_metrics(metrics_priv, unicode, *glyph);
     return true;
 }
@@ -339,7 +301,7 @@ cached_h_advance(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                  void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
+    ASS_GlyphMetrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
     if (!metrics)
         return 0;
 
@@ -351,7 +313,7 @@ cached_v_advance(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                  void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
+    ASS_GlyphMetrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
     if (!metrics)
         return 0;
 
@@ -370,7 +332,7 @@ cached_v_origin(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                 hb_position_t *x, hb_position_t *y, void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
+    ASS_GlyphMetrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
     if (!metrics)
         return false;
 
@@ -384,13 +346,11 @@ get_h_kerning(hb_font_t *font, void *font_data, hb_codepoint_t first,
                  hb_codepoint_t second, void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Face face = metrics_priv->hash_key.font->faces[metrics_priv->hash_key.face_index];
-    FT_Vector kern;
-
-    if (FT_Get_Kerning(face, first, second, FT_KERNING_DEFAULT, &kern))
+    ASS_Face *face = metrics_priv->hash_key.font->faces[metrics_priv->hash_key.face_index];
+    int32_t x;
+    if (!ass_face_get_kerning(face, first, second, &x))
         return 0;
-
-    return kern.x;
+    return x;
 }
 
 static hb_position_t
@@ -405,7 +365,7 @@ cached_extents(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                hb_glyph_extents_t *extents, void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
+    ASS_GlyphMetrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
     if (!metrics)
         return false;
 
@@ -422,30 +382,24 @@ get_contour_point(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                      hb_position_t *y, void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Face face = metrics_priv->hash_key.font->faces[metrics_priv->hash_key.face_index];
-    int load_flags = FT_LOAD_DEFAULT | FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH
-        | FT_LOAD_IGNORE_TRANSFORM;
-
-    if (FT_Load_Glyph(face, glyph, load_flags))
+    ASS_Face *face = metrics_priv->hash_key.font->faces[metrics_priv->hash_key.face_index];
+    int32_t px, py;
+    if (!ass_face_get_contour_point(face, glyph, point_index, &px, &py))
         return false;
-
-    if (point_index >= (unsigned)face->glyph->outline.n_points)
-        return false;
-
-    *x = face->glyph->outline.points[point_index].x;
-    *y = face->glyph->outline.points[point_index].y;
+    *x = px;
+    *y = py;
     return true;
 }
 
 bool ass_create_hb_font(ASS_Font *font, int index)
 {
-    FT_Face face = font->faces[index];
+    ASS_Face *face = font->faces[index];
     hb_face_t *hb_face = hb_face_create_for_tables(get_reference_table, face, NULL);
     if (hb_face_is_immutable(hb_face))
         return false;
 
-    hb_face_set_index(hb_face, face->face_index);
-    hb_face_set_upem(hb_face, face->units_per_EM);
+    hb_face_set_index(hb_face, ass_face_get_index(face));
+    hb_face_set_upem(hb_face, ass_face_get_units_per_em(face));
 
     hb_font_t *hb_font = hb_font_create(hb_face);
     hb_face_destroy(hb_face);
@@ -471,7 +425,7 @@ static hb_font_t *get_hb_font(ASS_Shaper *shaper, GlyphInfo *info)
         .face_index = info->face_index,
         .size = info->font_size,
     };
-    FT_Size_Metrics *m = ass_cache_get(shaper->face_size_metrics_cache, &key, NULL);
+    ASS_SizeMetrics *m = ass_cache_get(shaper->face_size_metrics_cache, &key, NULL);
     if (!m)
         return NULL;
 
@@ -793,11 +747,11 @@ static void shape_fribidi(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
     // update indexes
     for (i = 0; i < len; i++) {
         GlyphInfo *info = glyphs + i;
-        FT_Face face = info->font->faces[info->face_index];
+        ASS_Face *face = info->font->faces[info->face_index];
         info->symbol = shaper->event_text[i];
-        info->glyph_index = ass_font_index_magic(face, shaper->event_text[i]);
+        info->glyph_index = ass_face_index_magic(face, shaper->event_text[i]);
         if (info->glyph_index)
-            info->glyph_index = FT_Get_Char_Index(face, info->glyph_index);
+            info->glyph_index = ass_face_get_char_index(face, info->glyph_index);
     }
 
     free(joins);
