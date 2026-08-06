@@ -93,11 +93,30 @@ if iconv_dep.found()
     conf.set('CONFIG_ICONV', 1)
 endif
 
-deps += dependency(
-    'freetype2',
-    version: '>= 9.17.3',
-    default_options: ['harfbuzz=disabled'],
-)
+# FreeType: required unless Core Text can serve system fonts on Apple.
+# Embedded / portable fonts still prefer FreeType when available.
+freetype_opt = get_option('freetype')
+freetype = false
+freetype_dep = disabler()
+if not freetype_opt.disabled()
+    freetype_required = freetype_opt.enabled() or (
+        freetype_opt.auto() and host_machine.system() != 'darwin'
+    )
+    freetype_dep = dependency(
+        'freetype2',
+        version: '>= 9.17.3',
+        default_options: ['harfbuzz=disabled'],
+        required: freetype_required,
+    )
+    freetype = freetype_dep.found()
+endif
+if host_machine.system() != 'darwin'
+    if not freetype
+        error('FreeType is required on this platform')
+    endif
+    deps += freetype_dep
+    conf.set('CONFIG_FREETYPE', 1)
+endif
 
 deps += dependency(
     'fribidi',
@@ -188,6 +207,18 @@ if not get_option('coretext').disabled()
             coretext = true
             font_providers += ['Core Text']
         endif
+    endif
+endif
+
+# Finalize FreeType on Darwin: optional if CoreText is present
+if host_machine.system() == 'darwin'
+    if freetype
+        deps += freetype_dep
+        conf.set('CONFIG_FREETYPE', 1)
+    elif not coretext
+        error('Either FreeType or CoreText is required on Darwin')
+    else
+        message('Building without FreeType; system fonts use Core Text only')
     endif
 endif
 

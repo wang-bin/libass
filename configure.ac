@@ -33,6 +33,8 @@ AC_ARG_ENABLE([directwrite], AS_HELP_STRING([--disable-directwrite],
     [disable DirectWrite support (Windows only) @<:@default=check@:>@]))
 AC_ARG_ENABLE([coretext], AS_HELP_STRING([--disable-coretext],
     [disable Core Text support (Apple only) @<:@default=check@:>@]))
+AC_ARG_ENABLE([freetype], AS_HELP_STRING([--disable-freetype],
+    [disable FreeType (Apple only; requires Core Text) @<:@default=check@:>@]))
 AC_ARG_ENABLE([libunibreak], AS_HELP_STRING([--disable-libunibreak],
     [disable libunibreak support @<:@default=check@:>@]))
 AC_ARG_ENABLE([require-system-font-provider], AS_HELP_STRING([--disable-require-system-font-provider],
@@ -92,11 +94,28 @@ AC_SEARCH_LIBS([lrint], [m], [
 pkg_libs="$LIBS"
 
 ## Check for libraries via pkg-config and add to pkg_requires as needed
-PKG_CHECK_MODULES([FREETYPE], [freetype2 >= 9.17.3], [
-    pkg_requires="freetype2 >= 9.17.3"
-    CFLAGS="$CFLAGS $FREETYPE_CFLAGS"
-    LIBS="$LIBS $FREETYPE_LIBS"
+freetype=false
+AS_IF([test "x$enable_freetype" != xno], [
+    PKG_CHECK_MODULES([FREETYPE], [freetype2 >= 9.17.3], [
+        pkg_requires="freetype2 >= 9.17.3"
+        CFLAGS="$CFLAGS $FREETYPE_CFLAGS"
+        LIBS="$LIBS $FREETYPE_LIBS"
+        AC_DEFINE(CONFIG_FREETYPE, 1, [found FreeType via pkg-config])
+        freetype=true
+    ], [
+        AS_IF([test "x$enable_freetype" = xyes], [
+            AC_MSG_ERROR([FreeType was explicitly requested but not found])
+        ])
+        AS_CASE([$host_os],
+            [darwin*], [],
+            [AC_MSG_ERROR([FreeType is required on this platform])])
+    ])
+], [
+    AS_CASE([$host_os],
+        [darwin*], [],
+        [AC_MSG_ERROR([--disable-freetype is only supported on Darwin])])
 ])
+AM_CONDITIONAL([FREETYPE], [test "x$freetype" = xtrue])
 
 PKG_CHECK_MODULES([FRIBIDI], [fribidi >= 0.19.1], [
     pkg_requires="fribidi >= 0.19.1, ${pkg_requires}"
@@ -400,6 +419,10 @@ AM_CONDITIONAL([ENABLE_CHECKASM], [test "x$can_asm" = xtrue && test "x$GCC" = xy
 AM_CONDITIONAL([FONTCONFIG], [test "x$fontconfig" = xtrue])
 AM_CONDITIONAL([CORETEXT], [test "x$coretext" = xtrue])
 AM_CONDITIONAL([DIRECTWRITE], [test "x$directwrite" = xtrue])
+
+AS_IF([test "x$freetype" != xtrue && test "x$coretext" != xtrue], [
+    AC_MSG_ERROR([Either FreeType or CoreText is required])
+])
 
 ## Define C Macros not relating to libraries
 AM_COND_IF([ASM], [
