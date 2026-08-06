@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2013 Stefano Pigozzi <stefano.pigozzi@gmail.com>
+ * Copyright (C) 2026
  *
  * This file is part of libass.
  *
@@ -28,13 +29,17 @@
 #include <ApplicationServices/ApplicationServices.h>
 #endif
 
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
 #include "ass_coretext.h"
+#include "ass_face.h"
+#include "ass_utils.h"
 
 #if __has_builtin(__builtin_available)
 #define CHECK_AVAILABLE(sym, ...) __builtin_available(__VA_ARGS__)
 #else
-// Cast to suppress "comparison never succeeds" warnings in some compilers
-// when the build target is new enough that sym isn't a weak symbol
 #define CHECK_AVAILABLE(sym, ...) (!!(intptr_t) &sym)
 #endif
 
@@ -45,6 +50,11 @@ static const ASS_FontMapping font_substitutions[] = {
     {"serif", "Times"},
     {"monospace", "Courier"}
 };
+
+typedef struct {
+    CFCharacterSetRef charset;
+    CTFontDescriptorRef descriptor;
+} CoreTextFontPriv;
 
 static char *cfstr2buf(CFStringRef string)
 {
@@ -66,8 +76,12 @@ static char *cfstr2buf(CFStringRef string)
 
 static void destroy_font(void *priv)
 {
-    CFCharacterSetRef set = priv;
-    SAFE_CFRelease(set);
+    CoreTextFontPriv *p = priv;
+    if (!p)
+        return;
+    SAFE_CFRelease(p->charset);
+    SAFE_CFRelease(p->descriptor);
+    free(p);
 }
 
 static bool check_glyph(void *priv, uint32_t code)
@@ -75,12 +89,11 @@ static bool check_glyph(void *priv, uint32_t code)
     if (code == 0)
         return true;
 
-    CFCharacterSetRef set = priv;
-
-    if (!set)
+    CoreTextFontPriv *p = priv;
+    if (!p || !p->charset)
         return true;
 
-    return CFCharacterSetIsLongCharacterMember(set, code);
+    return CFCharacterSetIsLongCharacterMember(p->charset, code);
 }
 
 static char *get_font_file(CTFontDescriptorRef fontd)
@@ -88,14 +101,11 @@ static char *get_font_file(CTFontDescriptorRef fontd)
     CFURLRef url = NULL;
     if (false) {}
 #ifdef MAC_OS_X_VERSION_10_6
-    // Declared in SDKs since 10.6, including iOS SDKs
     else if (CHECK_AVAILABLE(kCTFontURLAttribute, macOS 10.6, *)) {
         url = CTFontDescriptorCopyAttribute(fontd, kCTFontURLAttribute);
     }
 #endif
 #if !TARGET_OS_IPHONE && MAC_OS_X_VERSION_MIN_REQUIRED < 1060
-    // ATS is declared deprecated in newer macOS SDKs
-    // and not declared at all in iOS SDKs
     else {
         CTFontRef font = CTFontCreateWithFontDescriptor(fontd, 0, NULL);
         if (!font)
@@ -129,28 +139,98 @@ static char *get_name(CTFontDescriptorRef fontd, CFStringRef attr)
     return ret;
 }
 
-static bool get_font_info_ct(CTFontDescriptorRef fontd,
-                             char **path_out,
-                             ASS_FontProviderMetaData *info)
+static int weight_from_descriptor(CTFontDescriptorRef fontd)
 {
-    char *path = get_font_file(fontd);
-    *path_out = path;
-    if (!path || !*path) {
-        // skip the font if the URL field in the font descriptor is empty
-        return false;
-    }
+    CTFontRef font = CTFontCreateWithFontDescriptor(fontd, 0, NULL);
+    if (!font)
+        return 400;
+    CFDictionaryRef traits = CTFontCopyTraits(font);
+    CFRelease(font);
+    if (!traits)
+        return 400;
+    CFNumberRef wnum = CFDictionaryGetValue(traits, kCTFontWeightTrait);
+    CGFloat w = 0;
+    if (wnum)
+        CFNumberGetValue(wnum, kCFNumberCGFloatType, &w);
+    CFRelease(traits);
+    int tw = (int) lround((w + 1.0) * 400.0 + 100.0);
+    if (tw < 100) tw = 100;
+    if (tw > 900) tw = 900;
+    return tw;
+}
 
+static int style_from_descriptor(CTFontDescriptorRef fontd)
+{
+    CTFontRef font = CTFontCreateWithFontDescriptor(fontd, 0, NULL);
+    if (!font)
+        return 0;
+    CTFontSymbolicTraits tr = CTFontGetSymbolicTraits(font);
+    CFRelease(font);
+    int flags = 0;
+    if (tr & kCTFontTraitItalic)
+        flags |= ASS_STYLE_FLAG_ITALIC;
+    if (tr & kCTFontTraitBold)
+        flags |= ASS_STYLE_FLAG_BOLD;
+    return flags;
+}
+
+static bool fill_meta_from_descriptor(CTFontDescriptorRef fontd,
+                                      ASS_FontProviderMetaData *info)
+{
     char *ps_name = get_name(fontd, kCTFontNameAttribute);
     info->postscript_name = ps_name;
     if (!ps_name)
         return false;
 
     char *family_name = get_name(fontd, kCTFontFamilyNameAttribute);
-    info->extended_family = family_name;
-    if (!family_name)
+    if (!family_name) {
+        free(ps_name);
+        info->postscript_name = NULL;
         return false;
+    }
 
+    char *display_name = get_name(fontd, kCTFontDisplayNameAttribute);
+
+    info->extended_family = strdup(family_name);
+    info->n_family = 1;
+    info->families = calloc(1, sizeof(char *));
+    if (!info->families || !info->extended_family) {
+        free(family_name);
+        free(display_name);
+        free(info->extended_family);
+        free(info->families);
+        free(ps_name);
+        info->postscript_name = NULL;
+        return false;
+    }
+    info->families[0] = family_name;
+
+    if (display_name) {
+        info->n_fullname = 1;
+        info->fullnames = calloc(1, sizeof(char *));
+        if (!info->fullnames) {
+            free(display_name);
+            /* keep family; fullnames optional */
+            info->n_fullname = 0;
+        } else {
+            info->fullnames[0] = display_name;
+        }
+    }
+
+    info->weight = weight_from_descriptor(fontd);
+    info->style_flags = style_from_descriptor(fontd);
+    info->is_postscript = false;
     return true;
+}
+
+static ASS_Face *open_face_coretext(void *font_priv, ASS_Library *lib, void *ftlib)
+{
+    (void) ftlib;
+    CoreTextFontPriv *p = font_priv;
+    if (!p || !p->descriptor)
+        return NULL;
+    return ass_face_coretext_open(lib, (void *) p->descriptor,
+                                  NULL);
 }
 
 static void process_descriptors(ASS_FontProvider *provider, CFArrayRef fontsd)
@@ -163,17 +243,45 @@ static void process_descriptors(ASS_FontProvider *provider, CFArrayRef fontsd)
         CTFontDescriptorRef fontd = CFArrayGetValueAtIndex(fontsd, i);
         int index = -1;
 
-        char *path = NULL;
-        if (get_font_info_ct(fontd, &path, &meta)) {
-            CFCharacterSetRef set =
-                CTFontDescriptorCopyAttribute(fontd, kCTFontCharacterSetAttribute);
-            ass_font_provider_add_font(provider, &meta, path, index, (void*)set);
+        char *path = get_font_file(fontd);
+        if (!fill_meta_from_descriptor(fontd, &meta)) {
+            free(path);
+            continue;
         }
 
+        CoreTextFontPriv *priv = calloc(1, sizeof(*priv));
+        if (!priv) {
+            free(path);
+            goto free_meta;
+        }
+        priv->charset =
+            CTFontDescriptorCopyAttribute(fontd, kCTFontCharacterSetAttribute);
+        priv->descriptor = CFRetain(fontd);
+
+        /*
+         * Pass path for logging/compat, but open_face is used for actual
+         * face creation so hvgl / PingFangUI never goes through FreeType.
+         */
+        if (!ass_font_provider_add_font(provider, &meta, path, index, priv)) {
+            /* destroy_font already called on failure */
+            free(path);
+            goto free_meta;
+        }
+        free(path);
+
+free_meta:
         free(meta.postscript_name);
         free(meta.extended_family);
-
-        free(path);
+        if (meta.families) {
+            for (int j = 0; j < meta.n_family; j++)
+                free(meta.families[j]);
+            free(meta.families);
+        }
+        if (meta.fullnames) {
+            for (int j = 0; j < meta.n_fullname; j++)
+                free(meta.fullnames[j]);
+            free(meta.fullnames);
+        }
     }
 }
 
@@ -304,11 +412,15 @@ static ASS_FontProviderFuncs coretext_callbacks = {
     .match_fonts        = match_fonts,
     .get_substitutions  = get_substitutions,
     .get_fallback       = get_fallback,
+    .open_face          = open_face_coretext,
 };
 
 ASS_FontProvider *
 ass_coretext_add_provider(ASS_Library *lib, ASS_FontSelector *selector,
                           const char *config, void *ftlib)
 {
+    (void) lib;
+    (void) config;
+    (void) ftlib;
     return ass_font_provider_new(selector, &coretext_callbacks, NULL);
 }
