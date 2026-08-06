@@ -81,9 +81,12 @@ if directwrite
 endif
 if coretext
     libass_src += src_coretext
+    libass_src += files('ass_face_coretext.c')
 endif
 
-libass_src += files('ass_face_ft.c')
+if freetype
+    libass_src += files('ass_face_ft.c')
+endif
 
 if enable_asm
     asm_sources = []
