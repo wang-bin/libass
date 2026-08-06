@@ -101,14 +101,18 @@ static void render_context_done(RenderContext *state)
 
 ASS_Renderer *ass_renderer_init(ASS_Library *library)
 {
-    int error;
-    FT_Library ft;
+    int error = 0;
+    (void) error;
     ASS_Renderer *priv = 0;
+#ifdef CONFIG_FREETYPE
+    FT_Library ft = NULL;
     int vmajor, vminor, vpatch;
+#endif
 
     ass_msg(library, MSGL_INFO, "libass API version: 0x%X", LIBASS_VERSION);
     ass_msg(library, MSGL_INFO, "libass source: %s", CONFIG_SOURCEVERSION);
 
+#ifdef CONFIG_FREETYPE
     error = FT_Init_FreeType(&ft);
     if (error) {
         ass_msg(library, MSGL_FATAL, "%s failed", "FT_Init_FreeType");
@@ -118,15 +122,24 @@ ASS_Renderer *ass_renderer_init(ASS_Library *library)
     FT_Library_Version(ft, &vmajor, &vminor, &vpatch);
     ass_msg(library, MSGL_V, "Raster: FreeType %d.%d.%d",
            vmajor, vminor, vpatch);
+#else
+    ass_msg(library, MSGL_V, "Raster: system font outlines (no FreeType)");
+#endif
 
     priv = calloc(1, sizeof(ASS_Renderer));
     if (!priv) {
+#ifdef CONFIG_FREETYPE
         FT_Done_FreeType(ft);
+#endif
         goto fail;
     }
 
     priv->library = library;
+#ifdef CONFIG_FREETYPE
     priv->ftlibrary = ft;
+#else
+    priv->ftlibrary = NULL;
+#endif
     // images_root and related stuff is zero-filled in calloc
 
     unsigned flags = ASS_CPU_FLAG_ALL;
@@ -190,7 +203,12 @@ void ass_renderer_done(ASS_Renderer *render_priv)
     if (render_priv->fontselect)
         ass_fontselect_free(render_priv->fontselect);
     if (render_priv->ftlibrary)
+#ifdef CONFIG_FREETYPE
         FT_Done_FreeType(render_priv->ftlibrary);
+#else
+        { /* no-op */ }
+#endif
+
     free(render_priv->eimg);
 
     render_context_done(&render_priv->state);
@@ -1242,13 +1260,14 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
     case OUTLINE_GLYPH:
         {
             GlyphHashKey *k = &outline_key->u.glyph;
-            ass_face_set_size(k->font->faces[k->face_index], k->size);
-            if (!ass_font_get_glyph(k->font, k->face_index, k->glyph_index,
-                                    render_priv->settings.hinting))
-                return 1;
-            if (!ass_get_glyph_outline(&v->outline[0], &v->advance,
-                                       k->font->faces[k->face_index],
-                                       k->flags))
+            ASS_Face *face = k->font->faces[k->face_index];
+            ass_face_set_size(face, k->size);
+            if (!ass_face_get_glyph_outline(face, k->glyph_index,
+                                           render_priv->settings.hinting,
+                                           k->font->desc.bold,
+                                           k->font->desc.italic,
+                                           k->flags,
+                                           &v->outline[0], &v->advance))
                 return 1;
             ass_font_get_asc_desc(k->font, k->face_index,
                                   &v->asc, &v->desc);

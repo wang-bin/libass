@@ -1053,7 +1053,7 @@ HRESULT WINAPI DWriteCreateFactory
 ASS_FontProvider *ass_directwrite_add_provider(ASS_Library *lib,
                                                ASS_FontSelector *selector,
                                                const char *config,
-                                               FT_Library ftlib)
+                                               void *ftlib)
 {
     HRESULT hr = S_OK;
     IDWriteFactory *dwFactory = NULL;

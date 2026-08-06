@@ -23,10 +23,12 @@
 #include <inttypes.h>
 #include <stdbool.h>
 #include <fribidi.h>
+#ifdef CONFIG_FREETYPE
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_GLYPH_H
 #include FT_SYNTHESIS_H
+#endif
 #include <hb.h>
 
 #include "ass.h"
@@ -310,7 +312,11 @@ typedef struct {
 
 struct ass_renderer {
     ASS_Library *library;
+#ifdef CONFIG_FREETYPE
     FT_Library ftlibrary;
+#else
+    void *ftlibrary;
+#endif
     ASS_FontSelector *fontselect;
     size_t num_emfonts;
     ASS_Settings settings;

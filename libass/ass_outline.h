@@ -19,8 +19,10 @@
 #ifndef LIBASS_OUTLINE_H
 #define LIBASS_OUTLINE_H
 
+#ifdef CONFIG_FREETYPE
 #include <ft2build.h>
 #include FT_OUTLINE_H
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -98,7 +100,9 @@ bool ass_outline_alloc(ASS_Outline *outline, size_t n_points, size_t n_segments)
 void ass_outline_free(ASS_Outline *outline);
 
 // expects preallocated outline and works inplace
+#ifdef CONFIG_FREETYPE
 bool ass_outline_convert(ASS_Outline *outline, const FT_Outline *source);
+#endif
 void ass_outline_add_rect(ASS_Outline *outline,
                           int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 

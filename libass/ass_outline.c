@@ -77,6 +77,7 @@ void ass_outline_free(ASS_Outline *outline)
 }
 
 
+#ifdef CONFIG_FREETYPE
 static bool valid_point(const FT_Vector *pt)
 {
     return pt->x >= -OUTLINE_MAX && pt->x <= OUTLINE_MAX &&
@@ -240,6 +241,7 @@ bool ass_outline_convert(ASS_Outline *outline, const FT_Outline *source)
     }
     return true;
 }
+#endif /* CONFIG_FREETYPE */
 
 /*
  * \brief Add a rectangle to the outline

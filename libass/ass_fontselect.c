@@ -29,15 +29,18 @@
 #include <sys/stat.h>
 #include <inttypes.h>
 #include <limits.h>
+#ifdef CONFIG_FREETYPE
 #include <ft2build.h>
-#include <sys/types.h>
 #include FT_FREETYPE_H
 #include FT_SFNT_NAMES_H
 #include FT_TRUETYPE_IDS_H
 #include FT_TRUETYPE_TABLES_H
+#include FT_TYPE1_TABLES_H
+#endif
 
 #include "ass_utils.h"
 #include "ass.h"
+#include "ass_face.h"
 #include "ass_library.h"
 #include "ass_filesystem.h"
 #include "ass_fontselect.h"
@@ -60,7 +63,7 @@ struct font_info {
     int n_family;
     int n_fullname;
 
-    FT_Long style_flags;
+    int style_flags;
     int weight;           // TrueType scale, 100-900
 
     // how to access this face
@@ -84,7 +87,7 @@ struct font_info {
 
 struct font_selector {
     ASS_Library *library;
-    FT_Library ftlibrary;
+    void *ftlibrary;
 
     // uid counter
     int uid;
@@ -110,6 +113,7 @@ struct font_provider {
 };
 
 typedef struct font_data_ft FontDataFT;
+#ifdef CONFIG_FREETYPE
 struct font_data_ft {
     ASS_Library *lib;
     FT_Face face;
@@ -159,7 +163,28 @@ static ASS_FontProviderFuncs ft_funcs = {
     .check_glyph       = check_glyph_ft,
     .destroy_font      = destroy_font_ft,
 };
+#endif /* CONFIG_FREETYPE */
 
+#ifndef CONFIG_FREETYPE
+static bool check_glyph_stub(void *priv, uint32_t code)
+{
+    (void) priv;
+    (void) code;
+    return true;
+}
+
+static void destroy_font_stub(void *priv)
+{
+    (void) priv;
+}
+
+static ASS_FontProviderFuncs empty_embedded_funcs = {
+    .check_glyph  = check_glyph_stub,
+    .destroy_font = destroy_font_stub,
+};
+#endif
+
+#ifdef CONFIG_FREETYPE
 static void load_fonts_from_dir(ASS_Library *library, const char *dir)
 {
     ASS_Dir d;
@@ -184,6 +209,7 @@ static void load_fonts_from_dir(ASS_Library *library, const char *dir)
     }
     ass_close_dir(&d);
 }
+#endif /* CONFIG_FREETYPE */
 
 /**
  * \brief Create a bare font provider.
@@ -250,6 +276,53 @@ static void ass_font_provider_free_fontinfo(ASS_FontInfo *info)
  * \param info metadata, returned here
  * \return success
  */
+#ifdef CONFIG_FREETYPE
+static int meta_face_weight(FT_Face face)
+{
+    TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
+    FT_UShort os2Weight = os2 ? os2->usWeightClass : 0;
+    switch (os2Weight) {
+    case 0:
+        return 300 * !!(face->style_flags & ASS_STYLE_FLAG_BOLD) + 400;
+    case 1: return 100;
+    case 2: return 200;
+    case 3: return 300;
+    case 4: return 350;
+    case 5: return 400;
+    case 6: return 600;
+    case 7: return 700;
+    case 8: return 800;
+    case 9: return 900;
+    default:
+        return os2Weight;
+    }
+}
+
+static int meta_face_style_flags(FT_Face face)
+{
+    TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
+    if (os2) {
+        int ret = 0;
+        if (os2->fsSelection & 1)
+            ret |= ASS_STYLE_FLAG_ITALIC;
+        if (os2->fsSelection & (1 << 5))
+            ret |= ASS_STYLE_FLAG_BOLD;
+        return ret;
+    }
+    int ret = 0;
+    if (face->style_flags & ASS_STYLE_FLAG_ITALIC)
+        ret |= ASS_STYLE_FLAG_ITALIC;
+    if (face->style_flags & ASS_STYLE_FLAG_BOLD)
+        ret |= ASS_STYLE_FLAG_BOLD;
+    return ret;
+}
+
+static bool meta_face_is_postscript(FT_Face face)
+{
+    PS_FontInfoRec postscript_info;
+    return !FT_Get_PS_Font_Info(face, &postscript_info);
+}
+
 static bool
 get_font_info(FT_Library lib, FT_Face face, const char *fallback_family_name,
               ASS_FontProviderMetaData *info)
@@ -310,11 +383,11 @@ get_font_info(FT_Library lib, FT_Face face, const char *fallback_family_name,
         goto error;
 
     // calculate sensible weight
-    info->weight = ass_face_get_weight(face);
-    info->style_flags = ass_face_get_style_flags(face);
+    info->weight = meta_face_weight(face);
+    info->style_flags = meta_face_style_flags(face);
 
     info->postscript_name = (char *)FT_Get_Postscript_Name(face);
-    info->is_postscript = ass_face_is_postscript(face);
+    info->is_postscript = meta_face_is_postscript(face);
 
     if (num_family) {
         info->families = calloc(num_family, sizeof(char *));
@@ -349,6 +422,7 @@ error:
 
     return false;
 }
+#endif /* CONFIG_FREETYPE */
 
 /**
  * \brief Free the dynamically allocated fields of metadata
@@ -390,30 +464,36 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
     ASS_FontProviderMetaData implicit_meta = {0};
 
     if (!meta->n_family) {
-        FT_Face face;
+#ifdef CONFIG_FREETYPE
+        FT_Face face = NULL;
+        unsigned char *mem_buf = NULL;
         if (provider->funcs.get_font_index)
             index = provider->funcs.get_font_index(data);
         if (!path) {
-            ASS_FontStream stream = {
-                .func = provider->funcs.get_data,
-                .priv = data,
-            };
-            // This name is only used in an error message, so use
-            // our best name but don't panic if we don't have any.
-            // Prefer PostScript name because it is unique.
-            const char *name = meta->postscript_name ?
-                meta->postscript_name : meta->extended_family;
-            face = ass_face_stream(selector->library, selector->ftlibrary,
-                                   name, &stream, index);
+            size_t sz = provider->funcs.get_data(data, NULL, 0, 0);
+            mem_buf = malloc(sz);
+            if (!mem_buf)
+                goto error;
+            provider->funcs.get_data(data, mem_buf, 0, sz);
+            if (FT_New_Memory_Face(selector->ftlibrary, mem_buf, (FT_Long) sz,
+                                   index >= 0 ? index : 0, &face)) {
+                free(mem_buf);
+                goto error;
+            }
         } else {
-            face = ass_face_open(selector->library, selector->ftlibrary,
-                                 path, meta->postscript_name, index);
+            ASS_Face *aface = ass_face_ft_open(selector->library,
+                    selector->ftlibrary, path, meta->postscript_name, index);
+            if (!aface)
+                goto error;
+            int fi = ass_face_get_index(aface);
+            ass_face_done(aface);
+            if (FT_New_Face(selector->ftlibrary, path, fi, &face))
+                goto error;
         }
-        if (!face)
-            goto error;
         if (!get_font_info(selector->ftlibrary, face, meta->extended_family,
                            &implicit_meta)) {
             FT_Done_Face(face);
+            free(mem_buf);
             goto error;
         }
         if (implicit_meta.postscript_name) {
@@ -421,12 +501,17 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
                 strdup(implicit_meta.postscript_name);
             if (!implicit_meta.postscript_name) {
                 FT_Done_Face(face);
+                free(mem_buf);
                 goto error;
             }
         }
         FT_Done_Face(face);
+        free(mem_buf);
         implicit_meta.extended_family = meta->extended_family;
         meta = &implicit_meta;
+#else
+        goto error;
+#endif
     }
 
 #if 0
@@ -652,17 +737,17 @@ static unsigned font_attributes_similarity(ASS_FontInfo *a, ASS_FontInfo *req)
     unsigned score = 0;
 
     // Assign score for italics mismatch
-    if ((req->style_flags & FT_STYLE_FLAG_ITALIC) &&
-        !(a->style_flags & FT_STYLE_FLAG_ITALIC))
+    if ((req->style_flags & ASS_STYLE_FLAG_ITALIC) &&
+        !(a->style_flags & ASS_STYLE_FLAG_ITALIC))
         score += 1;
-    else if (!(req->style_flags & FT_STYLE_FLAG_ITALIC) &&
-             (a->style_flags & FT_STYLE_FLAG_ITALIC))
+    else if (!(req->style_flags & ASS_STYLE_FLAG_ITALIC) &&
+             (a->style_flags & ASS_STYLE_FLAG_ITALIC))
         score += 4;
 
     int a_weight = a->weight;
 
     // Offset effective weight for faux-bold (only if font isn't flagged as bold)
-    if ((req->weight > a->weight + 150) && !(a->style_flags & FT_STYLE_FLAG_BOLD))
+    if ((req->weight > a->weight + 150) && !(a->style_flags & ASS_STYLE_FLAG_BOLD))
         a_weight += 120;
 
     // Assign score for weight mismatch
@@ -720,7 +805,7 @@ find_font(ASS_FontSelector *priv,
         return NULL;
 
     // fill font request
-    req.style_flags = (italic ? FT_STYLE_FLAG_ITALIC : 0);
+    req.style_flags = (italic ? ASS_STYLE_FLAG_ITALIC : 0);
     req.weight      = bold;
 
     // Match font family name against font list
@@ -790,10 +875,21 @@ find_font(ASS_FontSelector *priv,
         } else
             *index = selected->index;
 
-        // set up memory stream if there is no path
-        if (selected->path == NULL) {
+        // Prefer native open_face (CoreText etc.) over FreeType file open
+        if (provider->funcs.open_face) {
+            stream->open_face = provider->funcs.open_face;
+            stream->priv = selected->priv;
+            stream->func = NULL;
+            if (selected->postscript_name)
+                result = selected->postscript_name;
+            else if (selected->path)
+                result = selected->path;
+            else
+                result = selected->families[0];
+        } else if (selected->path == NULL) {
             stream->func = provider->funcs.get_data;
             stream->priv = selected->priv;
+            stream->open_face = NULL;
             // Prefer PostScript name because it is unique. This is only
             // used for display purposes so it doesn't matter that much,
             // though.
@@ -801,8 +897,10 @@ find_font(ASS_FontSelector *priv,
                 result = selected->postscript_name;
             else
                 result = selected->families[0];
-        } else
+        } else {
+            stream->open_face = NULL;
             result = selected->path;
+        }
 
     }
 
@@ -948,6 +1046,7 @@ char *ass_font_select(ASS_FontSelector *priv,
  *
  * Builds a FontInfo with FreeType and some table reading.
 */
+#ifdef CONFIG_FREETYPE
 static void process_fontdata(ASS_FontProvider *priv, int idx)
 {
     ASS_FontSelector *selector = priv->parent;
@@ -974,8 +1073,6 @@ static void process_fontdata(ASS_FontProvider *priv, int idx)
         }
 
         num_faces = face->num_faces;
-
-        ass_charmap_magic(library, face);
 
         memset(&info, 0, sizeof(ASS_FontProviderMetaData));
         if (!get_font_info(selector->ftlibrary, face, NULL, &info)) {
@@ -1006,6 +1103,7 @@ static void process_fontdata(ASS_FontProvider *priv, int idx)
         free_font_info(&info);
     }
 }
+#endif /* CONFIG_FREETYPE */
 
 /**
  * \brief Create font provider for embedded fonts. This parses the fonts known
@@ -1016,6 +1114,7 @@ static void process_fontdata(ASS_FontProvider *priv, int idx)
 static ASS_FontProvider *
 ass_embedded_fonts_add_provider(ASS_FontSelector *selector, size_t *num_emfonts)
 {
+#ifdef CONFIG_FREETYPE
     ASS_FontProvider *priv = ass_font_provider_new(selector, &ft_funcs, NULL);
     if (priv == NULL)
         return NULL;
@@ -1031,12 +1130,20 @@ ass_embedded_fonts_add_provider(ASS_FontSelector *selector, size_t *num_emfonts)
     *num_emfonts = lib->num_fontdata;
 
     return priv;
+#else
+    ASS_Library *lib = selector->library;
+    *num_emfonts = 0;
+    if (lib->num_fontdata || (lib->fonts_dir && lib->fonts_dir[0]))
+        ass_msg(lib, MSGL_WARN,
+                "Embedded fonts require FreeType; skipping");
+    return ass_font_provider_new(selector, &empty_embedded_funcs, NULL);
+#endif
 }
 
 struct font_constructors {
     ASS_DefaultFontProvider id;
     ASS_FontProvider *(*constructor)(ASS_Library *, ASS_FontSelector *,
-                                     const char *, FT_Library);
+                                     const char *, void *);
     const char *name;
 };
 
@@ -1068,7 +1175,7 @@ struct font_constructors font_constructors[] = {
  * \return newly created font selector
  */
 ASS_FontSelector *
-ass_fontselect_init(ASS_Library *library, FT_Library ftlibrary, size_t *num_emfonts,
+ass_fontselect_init(ASS_Library *library, void *ftlibrary, size_t *num_emfonts,
                     const char *family, const char *path, const char *config,
                     ASS_DefaultFontProvider dfp)
 {
@@ -1193,8 +1300,13 @@ size_t ass_update_embedded_fonts(ASS_FontSelector *selector, size_t num_loaded)
     if (!selector->embedded_provider)
         return num_loaded;
 
+#ifdef CONFIG_FREETYPE
     size_t num_fontdata = selector->library->num_fontdata;
     for (size_t i = num_loaded; i < num_fontdata; i++)
         process_fontdata(selector->embedded_provider, i);
     return num_fontdata;
+#else
+    (void) num_loaded;
+    return selector->library->num_fontdata;
+#endif
 }
