@@ -2,7 +2,7 @@
 
 [中文版 / Chinese](ohosfonts.cn.md)
 
-This document explains how [`libass/ass_ohosfonts.c`](../libass/ass_ohosfonts.c) in this fork wires **OpenHarmony / HarmonyOS (OHOS)** system fonts into libass: design, the recent fix for “many subtitles fail to render”, current limitations, and follow-ups.
+This document explains how [`libass/ass_ohosfonts.c`](../libass/ass_ohosfonts.c) in this fork wires **OpenHarmony / HarmonyOS (OHOS)** system fonts into libass: architecture, font-selection strategy, design rationale, limitations, and roadmap.
 
 Target API level: **12** (`OH_Drawing_FontMgr` / `MatchFamilyStyleCharacter` / FontParser are min-SDK and are **not** wrapped in `__builtin_available`). Only newer enumeration APIs (14 / 18) use `__builtin_available`.
 
@@ -41,7 +41,7 @@ flowchart TD
   path -->|still none| fail["fontselect failed"]
 ```
 
-**Takeaway:** Registering system font files is not enough. Without `get_fallback`, a Latin face such as `HarmonyOS Sans` **cannot switch** to `HarmonyOS Sans SC` / CJK for Han characters, which shows up as missing glyphs or blank lines.
+**Takeaway:** Registering system font files is not enough. Without `get_fallback`, a Latin face such as `HarmonyOS Sans` **cannot switch** to `HarmonyOS Sans SC` / CJK for Han characters. See [§4](#4-selection-aliases-and-cross-family-fallback) for how aliases and fallback work, and [§5](#5-design-rationale-and-log-examples) for why and how to verify in logs.
 
 ---
 
@@ -152,57 +152,52 @@ On OHOS, Latin and CJK are **split across files** (unlike a single global Arial)
 ├── HarmonyOS_Sans_TC.ttf       ← Traditional Chinese
 ├── NotoSansCJK-Regular.ttc     ← CJK coverage
 ├── NotoSans[wdth,wght].ttf     ← multi-script Noto
-└── …                           ← many script-specific fonts
+├── HMSymbolVF.ttf              ← HM Symbol variable font
+├── hm_symbol_config.json       ← HM Symbol layer/animation config (legacy)
+├── hm_symbol_config_next.json  ← same (newer, much larger)
+├── visibility_list.json        ← partial font visibility list
+└── …                           ← many script-specific fonts / emoji, …
 ```
 
 So `Arial → HarmonyOS Sans` only covers Latin; Chinese still needs **fallback to SC/CJK**.
 
+JSON files in the same directory are **not** OpenType fonts and are **not** used by libass selection:
+
+| File | Role | vs ohosfonts |
+|------|------|----------------|
+| `hm_symbol_config.json` / `hm_symbol_config_next.json` | HarmonyOS **HM Symbol** layer grouping / animation metadata (with `HMSymbolVF.ttf`) | **Not read**; ASS uses outlines/glyphs, not the Symbol animation pipeline |
+| `visibility_list.json` | System-side visibility / enable list for some fonts (e.g. a few extra TTFs) | **Not read**; enumeration uses Drawing APIs, not this list |
+
 ---
 
-## 4. Recent change: symptom, root cause, fix
+## 4. Selection: aliases and cross-family fallback
 
-### 4.1 Symptom (before the fix)
+Beyond enumeration, ohosfonts aligns with other platforms via **`get_substitutions` + `get_fallback` + `extended_family`**. Implementation: [`ass_ohosfonts.c`](../libass/ass_ohosfonts.c).
 
-~142 font paths were enumerated, yet many events still failed. Two log patterns:
+### 4.1 Aliases (`get_substitutions`)
 
-| Kind | Example | Log signature |
-|------|---------|---------------|
-| A. Unknown family | Style=`Verdana` / `Georgia` | `failed to find any fallback with glyph 0x0 for font: (Verdana, …)` |
-| B. Missing CJK glyph | Style=`Arial`, text with Han | Hit `HarmonyOS_Sans.ttf`, then `Glyph 0x5927 not found`, then fallback failed |
+Common ASS/CSS names (`Arial`, `Verdana`, `sans-serif`, …) usually have no same-named files on OHOS, so they must map to system families. At provider create, a dynamic `substitutions` table is built (load order in [§3.1](#31-entry-and-callbacks)):
 
-### 4.2 Root cause
+| Source | Behavior |
+|--------|----------|
+| System `FontConfigInfo` generic aliases | `alias → generic.familyName` |
+| System named fallback groups | Non-empty `groupName` → first family in the group |
+| Static `font_substitutions[]` | Fill ASS/CSS names not already mapped (e.g. verdana, Microsoft YaHei → SC) |
 
-```mermaid
-flowchart LR
-  subgraph before [ohosfonts before fix]
-    enumOk["System enum OK"]
-    subNarrow["Narrow substitutions<br/>no Verdana/Georgia"]
-    noFb["No get_fallback"]
-  end
+Empty / `NULL` `groupName` default fallback chains are **not** aliases; missing glyphs still go through `get_fallback`.
 
-  enumOk --> subNarrow
-  subNarrow --> missA["Kind A: no family at all"]
-  enumOk --> noFb
-  noFb --> missB["Kind B: Latin hit, Han dead end"]
+```text
+Source                         Example
+────────────────────────────────────────────────────────────
+System generic alias           device-defined → HarmonyOS Sans / …
+System named fallback group    groupName → first fallback family
+Static ASS/CSS (if absent)     sans-serif, arial, verdana, …
+                               microsoft yahei / 微软雅黑 → SC
 ```
 
-1. **Incomplete `get_substitutions`**: only arial/helvetica/…; common ASS names like Verdana/Georgia missing.  
-2. **No `get_fallback`**: not aligned with CoreText/DirectWrite/Fontconfig; cannot jump to `HarmonyOS Sans SC`.  
-3. **No `extended_family`**: even a future fallback name might not match.
+### 4.2 Cross-family fallback (`get_fallback`)
 
-> Note: `hm_symbol_config*.json` and `visibility_list.json` under `/system/fonts` are HM Symbol configs — **unrelated to ASS font selection**.
-
-### 4.3 What we changed
-
-| Change | Detail |
-|--------|--------|
-| Implement `get_fallback` | API 12: `MatchFamilyStyleCharacter` → reverse family resolve → static table |
-| Expand `font_substitutions` | Verdana/Georgia/Tahoma/…; Microsoft YaHei → SC |
-| Wire `GetSystemFontConfigInfo` | Build dynamic substitutions from system generic/alias (and named fallback groups); static seed fills gaps only |
-| Set `extended_family` | Same as `families[0]` / Drawing `fontFamily` |
-| Diagnostics (`MSGL_V` / `INFO` / `DBG2`) | Substitution hits, fallback path tags, non-scalable skips, scan summary, FontConfigInfo summary; per-face at DBG2 |
-
-#### `get_fallback` flow
+When a glyph is missing, `ass_font_select` calls `get_fallback(family, codepoint)` and expects **another family name** that covers the character (then `find_font` + `match_extended_family` against registered faces).
 
 ```mermaid
 flowchart TD
@@ -217,35 +212,70 @@ flowchart TD
   rev -->|miss| st3["Static table<br/>via=FontMgr+static"]
 ```
 
-**Why reverse lookup?** NDK `drawing_typeface.h` has **no** `TypefaceGetFamilyName`. We:
+- `codepoint == 0`: family itself could not be selected → return default `HarmonyOS Sans`.
+- Otherwise prefer `OH_Drawing_FontMgrMatchFamilyStyleCharacter` (API 12).
+- NDK has **no** `TypefaceGetFamilyName`, so reverse-resolve the matched typeface: walk `FontMgrGetFamilyName`, rematch with `MatchFamilyStyle` / `MatchFamilyStyleCharacter`, accept the family when the typeface pointer **equals** the match (Skia cache). On failure, use static `script_fallback_ranges[]` (Unicode range → HarmonyOS / Noto); if none match, `"HarmonyOS Sans"`.
 
-1. Call `MatchFamilyStyleCharacter` for the system-chosen typeface  
-2. Enumerate `FontMgrGetFamilyName`, rematch with `MatchFamilyStyle` / `MatchFamilyStyleCharacter`  
-3. If the typeface pointer **equals** step 1 (Skia cache), accept that family name  
-4. Else look up `script_fallback_ranges[]` (Unicode range → HarmonyOS / Noto family); if none match, use `"HarmonyOS Sans"`
+### 4.3 `extended_family` and diagnostics
 
-#### Alias table
+Each registered face stores its Drawing / OpenType family in **`extended_family`** (usually same as `families[0]`). Names from `get_fallback` are matched via `select_font(..., match_extended_family=true)`; without that field, cross-family hits fail.
 
-Prefer device `FontConfigInfo` generics/aliases; static seed fills ASS/CSS gaps:
+Useful log prefixes (`MSGL_V` / `INFO` / `DBG2`):
 
-```text
-Source                         Example
-────────────────────────────────────────────────────────────
-System generic alias           device-defined → HarmonyOS Sans / …
-System named fallback group    groupName → first fallback family
-Static ASS/CSS (if absent)     sans-serif, arial, verdana, …
-                               microsoft yahei / 微软雅黑 → SC
+| Prefix | Meaning |
+|--------|---------|
+| `FontMgr ready` | FontMgr created; family count |
+| `FontConfigInfo:` / `substitution mappings ready` | System alias load summary |
+| `registered fonts` / `scan summary` | Enumeration result and face counts |
+| `substitute 'X' -> 'Y'` | Alias hit |
+| `fallback U+…` | Cross-family path (`FontMgr` / `FontMgr+static` / `static` / `default family`) |
+| `skip non-scalable` / `add …` | Bitmap skip / per-face register (latter mostly DBG2) |
+
+---
+
+## 5. Design rationale and log examples
+
+### 5.1 Typical failures without these capabilities
+
+With enumeration alone—but no aliases or `get_fallback`—even ~142 font paths on device still produce two failure patterns:
+
+| Kind | Example | Log signature |
+|------|---------|---------------|
+| A. Unknown family | Style=`Verdana` / `Georgia` | `failed to find any fallback with glyph 0x0 for font: (Verdana, …)` |
+| B. Missing CJK glyph | Style=`Arial`, Han text | Hit `HarmonyOS_Sans.ttf`, then `Glyph 0x5927 not found`, then fallback failed |
+
+### 5.2 Mapping to system design constraints
+
+```mermaid
+flowchart LR
+  subgraph constraints [OHOS constraints]
+    enumOk["Enumerate system fonts"]
+    needAlias["ASS/CSS names ≠ system families"]
+    splitFace["Latin and CJK in separate files"]
+  end
+
+  enumOk --> needAlias
+  needAlias --> needSub["Need get_substitutions"]
+  enumOk --> splitFace
+  splitFace --> needFb["Need get_fallback"]
+  needFb --> needExt["Need extended_family"]
 ```
 
-### 4.4 Verification (vs logs)
+1. **Enumeration is not enough:** common ASS Windows/CSS names often have no on-disk peer → substitutions required (system `FontConfigInfo` + static seed).
+2. **Latin and CJK are split:** `HarmonyOS Sans` has no Han → missing glyphs must jump to `HarmonyOS Sans SC` / CJK (same role as `get_fallback` on CoreText / DirectWrite / Fontconfig).
+3. **Fallback names must match registered faces:** via `extended_family` + `match_extended_family`.
 
-| Case | Expected | Observed |
-|------|----------|----------|
-| Verdana / Georgia | Map to HarmonyOS Sans (incl. Italic) | `→ HarmonyOS_Sans*.ttf`, no `glyph 0x0` failure |
-| Arial + Han | Latin then SC | `HarmonyOS_Sans.ttf` → `Glyph 0x5927` → `HarmonyOS_Sans_SC.ttf` |
-| Unknown Latin face (e.g. Gandhi Sans) | `get_fallback(0)` → default family | Lands on system Sans; embedded fonts still win first |
-| `GetSystemFontConfigInfo` | Load system aliases; static seed fills gaps | `6 generics, …, 10 alias + 0 named-fallback maps`; `23 substitution mappings ready` (counts vary by device) |
-| Global | No `failed to find any fallback` | Count **0** |
+> Note: `hm_symbol_config*.json` and `visibility_list.json` under `/system/fonts` are HM Symbol configs — **unrelated to ASS font selection**.
+
+### 5.3 Expected behavior and log shape
+
+| Case | Expected behavior |
+|------|-------------------|
+| Verdana / Georgia | Map to HarmonyOS Sans (incl. Italic); no `glyph 0x0` failure |
+| Arial + Han | Latin `HarmonyOS_Sans.ttf`, then fallback to `HarmonyOS_Sans_SC.ttf` |
+| Unknown Latin face (e.g. Gandhi Sans) | `get_fallback(0)` → default family; embedded fonts still win first |
+| `GetSystemFontConfigInfo` | Load system aliases; static seed fills gaps (counts vary by device) |
+| Global | No `failed to find any fallback` |
 
 Verbose / info log examples:
 
@@ -264,7 +294,7 @@ ohosfonts: skip non-scalable '/system/fonts/Foo.ttf' #0
 
 ---
 
-## 5. App-side recommendations
+## 6. App-side recommendations
 
 | API | Advice |
 |-----|--------|
@@ -276,13 +306,13 @@ ohosfonts does **not** read HM Symbol JSON and does **not** need an app font dir
 
 ---
 
-## 6. Current limitations
+## 7. Current limitations
 
 1. **Family reverse lookup relies on typeface pointer identity**  
    No official typeface→family NDK API. If each `Match*` returns a fresh wrapper, reverse lookup fails and only the static table remains.
 
 2. **Static Unicode table / residual alias seed may not match every device family name**  
-   `script_fallback_ranges[]` still hard-codes typical HarmonyOS / Noto names for glyph fallback when FontMgr reverse lookup fails. Name aliases now prefer `GetSystemFontConfigInfo`; the static ASS/CSS seed only fills gaps. Rare historic scripts may still fall through to default `HarmonyOS Sans`. Named fallback groups map only to the **first** family (language tags in `FontFallbackInfo` are unused).
+   `script_fallback_ranges[]` still hard-codes typical HarmonyOS / Noto names for glyph fallback when FontMgr reverse lookup fails. Name aliases prefer `GetSystemFontConfigInfo`; the static ASS/CSS seed only fills gaps. Rare historic scripts may still fall through to default `HarmonyOS Sans`. Named fallback groups map only to the **first** family (language tags in `FontFallbackInfo` are unused).
 
 3. **`get_fallback` ignores requested bold/italic**  
    Uses fixed `FONT_WEIGHT_400` + `FONT_STYLE_NORMAL`. `find_font` scoring can still prefer a better face, but suboptimal files are possible.
@@ -295,7 +325,7 @@ ohosfonts does **not** read HM Symbol JSON and does **not** need an app font dir
 
 ---
 
-## 7. Future improvements
+## 8. Future improvements
 
 ```mermaid
 mindmap
@@ -317,18 +347,18 @@ mindmap
 
 ### Suggested priority
 
-| Priority | Item | Notes |
-|----------|------|-------|
-| High | Cache `get_fallback` | `(family, codepoint)` → family name; avoid full FontMgr scans |
-| Medium | Pass real style into fallback | Map bold/italic into `OH_Drawing_FontStyleStruct` (needs fontselect callback change or provider-side style state) |
-| Medium | Locale-aware fallback groups | Use `FontFallbackInfo.language` when picking among named/default groups |
-| Medium | If NDK adds `TypefaceGetFamilyName` | Drop pointer reverse lookup |
-| Low | Implement `match_fonts` | Defer rare faces; faster startup |
-| Low | Native Drawing `ASS_Face` | Only if FreeType cannot open system faces |
+| Priority | Item | Notes | Feasibility |
+|----------|------|-------|-------------|
+| High | Cache `get_fallback` | `(family, codepoint)` → family name; avoid full FontMgr scans | **High**: in-provider hash/LRU only; no fontselect API change; clear win when reverse lookup is expensive |
+| Medium | Pass real style into fallback | Map bold/italic into `OH_Drawing_FontStyleStruct` | **Medium–low**: `GetFallbackFunc` is `family + codepoint` only—no style; needs a fontselect signature change or fragile “last requested style” state in the provider. `find_font` scoring already mitigates somewhat |
+| Medium | Locale-aware fallback groups | Use `FontFallbackInfo.language` when picking among named/default groups | **Medium**: `FontConfigInfo` already exposes `language`; hard parts are a reliable locale for ASS events, and consuming empty-`groupName` default chains inside `get_fallback` (not only as aliases) |
+| Medium | If NDK adds `TypefaceGetFamilyName` | Drop pointer reverse lookup | **External dependency**: trivial to adopt once Huawei/OH ships the API; until then keep pointer reverse lookup + static table |
+| Low | Implement `match_fonts` | Defer rare faces; faster startup | **Medium–high**: provider hook already exists; work is correctly delaying `FT_New_Face` while staying consistent with meta / `get_fallback` (larger regression surface) |
+| Low | Native Drawing `ASS_Face` | Only if FreeType cannot open system faces | **Low today**: `FontGetPathForGlyph` needs **API 18+**; clean PathIterator needs **API 23+**; public NDK has **no** SFNT `GetTable` for HarfBuzz. Unrealistic at target API 12; revisit only if devices hit hvgl-like “select OK, open face fail” |
 
 ---
 
-## 8. Related files
+## 9. Related files
 
 | Path | Role |
 |------|------|
@@ -341,8 +371,8 @@ mindmap
 
 ---
 
-## 9. Summary
+## 10. Summary
 
-ohosfonts lets libass use OHOS system fonts **without Fontconfig**: Native Drawing **enumerates** faces, FreeType **renders** them, and **`get_substitutions` + `get_fallback`** (aligned with other platforms) fix the two main failure modes—“Western family not found” and “Latin face has no Han glyphs”.
+ohosfonts lets libass use OHOS system fonts **without Fontconfig**: Native Drawing **enumerates** faces, FreeType **renders** them, and **`get_substitutions` + `get_fallback`** (plus `extended_family`) align with other platforms—name aliases prefer system `FontConfigInfo`, and missing glyphs cross-family to SC/CJK and friends.
 
-The design is validated on API 12 devices. Remaining debt is mainly **fragile family reverse lookup**, **script fallback table maintenance**, and optional **lazy loading / native outline backends**. Name aliases now prefer system `FontConfigInfo`.
+The strategy is usable on API 12 devices. Remaining debt is mainly **fragile family reverse lookup**, **script fallback table maintenance**, and optional **lazy loading / native outline backends**.

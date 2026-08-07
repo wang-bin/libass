@@ -2,7 +2,7 @@
 
 [English](ohosfonts.md)
 
-本文说明本 fork 中 [`libass/ass_ohosfonts.c`](../libass/ass_ohosfonts.c) 如何在 **OpenHarmony / HarmonyOS（OHOS）** 上接入系统字体，以及近期为修复「大量字幕无法渲染」所做改动的原理、局限与后续改进方向。
+本文说明本 fork 中 [`libass/ass_ohosfonts.c`](../libass/ass_ohosfonts.c) 如何在 **OpenHarmony / HarmonyOS（OHOS）** 上接入系统字体：架构、选字策略、设计依据、局限与演进方向。
 
 目标 API level：**12**（`OH_Drawing_FontMgr` / `MatchFamilyStyleCharacter` / FontParser 为 min SDK，**不做** `__builtin_available`）。仅对更高版本枚举 API（14 / 18）使用 `__builtin_available`。
 
@@ -41,7 +41,7 @@ flowchart TD
   path -->|仍无| fail["fontselect failed"]
 ```
 
-**要点：** 仅注册系统字体文件不够。若缺少 `get_fallback`，拉丁主字体（如 `HarmonyOS Sans`）在遇到汉字时 **无法自动切到** `HarmonyOS Sans SC` / CJK，表现为缺字或整行空白。
+**要点：** 仅注册系统字体文件不够。若缺少 `get_fallback`，拉丁主字体（如 `HarmonyOS Sans`）在遇到汉字时 **无法自动切到** `HarmonyOS Sans SC` / CJK。别名与 fallback 的实现见 [§4](#4-选字实现别名与跨族-fallback)，动机与日志形态见 [§5](#5-设计依据与日志验证示例)。
 
 ---
 
@@ -152,57 +152,52 @@ OHOS 上拉丁与 CJK **拆成不同文件**（与「一个 Arial 含全球字�
 ├── HarmonyOS_Sans_TC.ttf       ← 繁体
 ├── NotoSansCJK-Regular.ttc     ← CJK 补充
 ├── NotoSans[wdth,wght].ttf     ← 多文种 Noto
-└── …                           ← 大量脚本专用字体
+├── HMSymbolVF.ttf              ← HM Symbol 可变字体
+├── hm_symbol_config.json       ← HM Symbol 图层/动画配置（旧）
+├── hm_symbol_config_next.json  ← 同上（新版，体积更大）
+├── visibility_list.json        ← 部分字体可见性名单
+└── …                           ← 大量脚本专用字体 / emoji 等
 ```
 
 因此「Arial → HarmonyOS Sans」只能解决西文；中文必须再 **fallback 到 SC/CJK**。
 
+同目录下的 JSON **不是**普通 OpenType，也不参与 libass 选字：
+
+| 文件 | 作用 | 与 ohosfonts |
+|------|------|----------------|
+| `hm_symbol_config.json` / `hm_symbol_config_next.json` | HarmonyOS **HM Symbol** 的图层分组、动画曲线等渲染元数据（配合 `HMSymbolVF.ttf`） | **不读取**；ASS 用轮廓/字形，不走 Symbol 动画管线 |
+| `visibility_list.json` | 系统侧「可见/启用」字体名单（如列出少量额外 TTF） | **不读取**；枚举走 Drawing API，不解析该名单 |
+
 ---
 
-## 4. 本次改动：问题、根因与修复
+## 4. 选字实现：别名与跨族 fallback
 
-### 4.1 现象（改前）
+ohosfonts 在枚举之外，通过 **`get_substitutions` + `get_fallback` + `extended_family`** 对齐其它平台的选字能力。细节实现见 [`ass_ohosfonts.c`](../libass/ass_ohosfonts.c)。
 
-设备上已枚举约 142 个字体路径，但仍大量失败。日志中两类典型错误：
+### 4.1 别名（`get_substitutions`）
 
-| 类型 | 样例 | 日志特征 |
-|------|------|----------|
-| A. 族名不存在 | Style=`Verdana` / `Georgia` | `failed to find any fallback with glyph 0x0 for font: (Verdana, …)` |
-| B. 缺 CJK 字形 | Style=`Arial`，文案含「大家…」 | 先命中 `HarmonyOS_Sans.ttf`，再 `Glyph 0x5927 not found`，随后 fallback 失败 |
+ASS / CSS 常见名（`Arial`、`Verdana`、`sans-serif` 等）在 OHOS 上通常没有同名文件，需要映射到系统族名。创建 provider 时构建一张动态 `substitutions` 表（加载顺序见 [§3.1](#31-入口与回调)）：
 
-### 4.2 根因
+| 来源 | 行为 |
+|------|------|
+| 系统 `FontConfigInfo` generic alias | `alias → generic.familyName` |
+| 系统命名 fallback 组 | 非空 `groupName` → 组内第一个 fallback 族 |
+| 静态 `font_substitutions[]` | 仅补尚未覆盖的 ASS/CSS 名（如 verdana、微软雅黑 → SC） |
 
-```mermaid
-flowchart LR
-  subgraph before [改前 ohosfonts]
-    enumOk["枚举系统字体 OK"]
-    subNarrow["substitutions 过窄<br/>无 Verdana/Georgia"]
-    noFb["未实现 get_fallback"]
-  end
+空 / `NULL` `groupName` 的默认 fallback 链 **不当别名**；缺字仍由 `get_fallback` 处理。
 
-  enumOk --> subNarrow
-  subNarrow --> missA["类型 A: 完全选不中"]
-  enumOk --> noFb
-  noFb --> missB["类型 B: 拉丁命中但汉字死路"]
+```text
+来源                           示例
+────────────────────────────────────────────────────────────
+系统 generic alias             设备定义 → HarmonyOS Sans / …
+系统命名 fallback 组           groupName → 组内第一个族
+静态 ASS/CSS（仅未覆盖时）     sans-serif, arial, verdana, …
+                               microsoft yahei / 微软雅黑 → SC
 ```
 
-1. **`get_substitutions` 不全**：只映射了 arial/helvetica 等，ASS 常用的 Verdana/Georgia 等未映射。
-2. **未实现 `get_fallback`**：与 CoreText/DirectWrite/Fontconfig 不对齐；缺字形时无法跨到 `HarmonyOS Sans SC`。
-3. **未设置 `extended_family`**：即便将来返回 fallback 族名，扩展族匹配也可能失败。
+### 4.2 跨族 fallback（`get_fallback`）
 
-> 说明：`/system/fonts` 下的 `hm_symbol_config*.json`、`visibility_list.json` 是 HM Symbol 配置，**与 ASS 选字无关**。
-
-### 4.3 修复内容
-
-| 改动 | 说明 |
-|------|------|
-| 实现 `get_fallback` | API 12：`MatchFamilyStyleCharacter` → 族名反查 → 失败则静态表 |
-| 扩展 `font_substitutions` | Verdana/Georgia/Tahoma/…；微软雅黑 → SC |
-| 接入 `GetSystemFontConfigInfo` | 系统 generic/alias（及命名 fallback 组）生成动态 substitutions；静态表仅补缺 |
-| 设置 `extended_family` | 与 `families[0]` / Drawing 的 `fontFamily` 一致 |
-| 诊断日志（`MSGL_V` / `INFO` / `DBG2`） | substitute 命中、fallback 路径、非 scalable 跳过、scan summary、FontConfigInfo 摘要；单 face 在 DBG2 |
-
-#### `get_fallback` 流程
+缺字形时，`ass_font_select` 调用 `get_fallback(family, codepoint)`，期望返回含该字符的 **另一族名**（再经 `find_font` + `match_extended_family` 命中已注册 face）。
 
 ```mermaid
 flowchart TD
@@ -217,35 +212,70 @@ flowchart TD
   rev -->|失败| st3["静态表<br/>via=FontMgr+static"]
 ```
 
-**为何需要「反查」：** NDK 的 `drawing_typeface.h` **没有** `TypefaceGetFamilyName`。只能：
+- `codepoint == 0`：表示「族名本身选不中」，返回默认族 `HarmonyOS Sans`。
+- 有码点时优先 `OH_Drawing_FontMgrMatchFamilyStyleCharacter`（API 12）。
+- NDK **没有** `TypefaceGetFamilyName`，故对匹配到的 typeface 做族名反查：枚举 `FontMgrGetFamilyName`，再 `MatchFamilyStyle` / `MatchFamilyStyleCharacter`，以 typeface **指针相等**（依赖 Skia 缓存）认定族名；失败则查静态 `script_fallback_ranges[]`（Unicode 区间 → HarmonyOS / Noto），未命中则 `"HarmonyOS Sans"`。
 
-1. 用 `MatchFamilyStyleCharacter` 得到系统选中的 typeface
-2. 枚举 `FontMgrGetFamilyName`，对各族再 `MatchFamilyStyle` / `MatchFamilyStyleCharacter`
-3. 若得到的 typeface 与步骤 1 **指针相同**（依赖 Skia 缓存），则认定该族名
-4. 否则查 `script_fallback_ranges[]`（按 Unicode 区间映射到 HarmonyOS / Noto 族名），未命中则 `"HarmonyOS Sans"`
+### 4.3 `extended_family` 与诊断
 
-#### 别名表
+注册每个 face 时把 Drawing / OpenType 族名写入 **`extended_family`**（通常与 `families[0]` 一致）。`get_fallback` 返回的名字在 `select_font(..., match_extended_family=true)` 时依赖该字段，否则跨族命中会失败。
 
-优先设备 `FontConfigInfo` 的 generic/alias；静态表只补缺：
+常用日志前缀（`MSGL_V` / `INFO` / `DBG2`）：
 
-```text
-来源                           示例
-────────────────────────────────────────────────────────────
-系统 generic alias             设备定义 → HarmonyOS Sans / …
-系统命名 fallback 组           groupName → 组内第一个族
-静态 ASS/CSS（仅未覆盖时）     sans-serif, arial, verdana, …
-                               microsoft yahei / 微软雅黑 → SC
+| 前缀 | 含义 |
+|------|------|
+| `FontMgr ready` | FontMgr 创建成功及族数量 |
+| `FontConfigInfo:` / `substitution mappings ready` | 系统别名加载摘要 |
+| `registered fonts` / `scan summary` | 枚举结果与 face 计数 |
+| `substitute 'X' -> 'Y'` | 别名命中 |
+| `fallback U+…` | 跨族路径（`FontMgr` / `FontMgr+static` / `static` / `default family`） |
+| `skip non-scalable` / `add …` | 跳过 bitmap / 注册单 face（后者多为 DBG2） |
+
+---
+
+## 5. 设计依据与日志验证示例
+
+### 5.1 缺少能力时的典型失败
+
+仅完成枚举、却没有别名或 `get_fallback` 时，即使设备上有约 142 个字体路径，仍会出现两类典型失败：
+
+| 类型 | 样例 | 日志特征 |
+|------|------|----------|
+| A. 族名不存在 | Style=`Verdana` / `Georgia` | `failed to find any fallback with glyph 0x0 for font: (Verdana, …)` |
+| B. 缺 CJK 字形 | Style=`Arial`，文案含汉字 | 先命中 `HarmonyOS_Sans.ttf`，再 `Glyph 0x5927 not found`，随后 fallback 失败 |
+
+### 5.2 与系统设计的对应关系
+
+```mermaid
+flowchart LR
+  subgraph constraints [OHOS 约束]
+    enumOk["枚举系统字体"]
+    needAlias["ASS/CSS 名与系统族名不同"]
+    splitFace["拉丁与 CJK 分文件"]
+  end
+
+  enumOk --> needAlias
+  needAlias --> needSub["需要 get_substitutions"]
+  enumOk --> splitFace
+  splitFace --> needFb["需要 get_fallback"]
+  needFb --> needExt["需要 extended_family"]
 ```
 
-### 4.4 改后验证（与日志对照）
+1. **仅枚举不够**：ASS 常用 Windows/CSS 名在磁盘上往往不存在 → 必须有 substitutions（系统 `FontConfigInfo` + 静态补缺）。
+2. **拉丁与 CJK 分族**：`HarmonyOS Sans` 不含汉字 → 缺字形时必须跨到 `HarmonyOS Sans SC` / CJK（与 CoreText / DirectWrite / Fontconfig 的 `get_fallback` 对齐）。
+3. **fallback 名要能匹配已注册 face**：靠 `extended_family` + `match_extended_family`。
 
-| 用例 | 期望 | 实测 |
-|------|------|------|
-| Verdana / Georgia | 映射到 HarmonyOS Sans（及 Italic 变体） | `→ HarmonyOS_Sans*.ttf`，无 `glyph 0x0` 失败 |
-| Arial + 汉字 | Latin 后再选 SC | `HarmonyOS_Sans.ttf` → `Glyph 0x5927` → `HarmonyOS_Sans_SC.ttf` |
-| 无同名的西文字体（如 Gandhi Sans） | `get_fallback(0)` 落到默认族 | 可落到系统 Sans；内嵌字体仍优先 |
-| `GetSystemFontConfigInfo` | 加载系统 alias，静态仅补缺 | `6 generics, …, 10 alias + 0 named-fallback maps`；`23 substitution mappings ready`（数值因机型而异） |
-| 全局 | 无 `failed to find any fallback` | 计数为 **0** |
+> 说明：`/system/fonts` 下的 `hm_symbol_config*.json`、`visibility_list.json` 是 HM Symbol 配置，**与 ASS 选字无关**。
+
+### 5.3 期望行为与日志形态
+
+| 用例 | 期望行为 |
+|------|----------|
+| Verdana / Georgia | 映射到 HarmonyOS Sans（及 Italic 变体），无 `glyph 0x0` 失败 |
+| Arial + 汉字 | 先 Latin `HarmonyOS_Sans.ttf`，再 fallback 到 `HarmonyOS_Sans_SC.ttf` |
+| 无同名的西文字体（如 Gandhi Sans） | `get_fallback(0)` 落到默认族；内嵌字体仍优先 |
+| `GetSystemFontConfigInfo` | 加载系统 alias，静态仅补缺（generics / alias 数量因机型而异） |
+| 全局 | 无 `failed to find any fallback` |
 
 verbose / info 日志示例：
 
@@ -264,7 +294,7 @@ ohosfonts: skip non-scalable '/system/fonts/Foo.ttf' #0
 
 ---
 
-## 5. 与应用侧的配合
+## 6. 与应用侧的配合
 
 | API | 建议 |
 |-----|------|
@@ -276,7 +306,7 @@ ohosfonts **不**读取 HM Symbol JSON，也 **不**依赖应用私有字体目�
 
 ---
 
-## 6. 当前缺点
+## 7. 当前缺点
 
 1. **族名反查依赖 typeface 指针相等**
    NDK 无官方「typeface → family」API。若运行时每次 `Match*` 返回新包装对象，反查会失败，只能走静态表。
@@ -295,7 +325,7 @@ ohosfonts **不**读取 HM Symbol JSON，也 **不**依赖应用私有字体目�
 
 ---
 
-## 7. 后续可改进方向
+## 8. 后续可改进方向
 
 ```mermaid
 mindmap
@@ -317,18 +347,18 @@ mindmap
 
 ### 建议优先级
 
-| 优先级 | 项 | 说明 |
-|--------|----|------|
-| 高 | 缓存 `get_fallback` 结果 | `(family, codepoint)` → 族名，避免每次扫全部 FontMgr 族 |
-| 中 | fallback 使用真实样式 | 把 bold/italic 映射进 `OH_Drawing_FontStyleStruct`（需扩展 fontselect 回调或在 provider 内另存样式） |
-| 中 | 按语言使用 fallback 组 | 利用 `FontFallbackInfo.language` 在命名/默认组中选型 |
-| 中 | 若 NDK 增加 `TypefaceGetFamilyName` | 去掉指针反查，简化并提高正确率 |
-| 低 | 实现 `match_fonts` | 延迟打开罕见字体，缩短启动 |
-| 低 | 原生 Drawing `ASS_Face` 后端 | 仅当出现 FreeType 无法打开的系统字时再做 |
+| 优先级 | 项 | 说明 | 可行性 |
+|--------|----|------|--------|
+| 高 | 缓存 `get_fallback` 结果 | `(family, codepoint)` → 族名，避免每次扫全部 FontMgr 族 | **高**：纯 provider 内哈希/LRU，不改 fontselect API；收益直接（反查贵时尤其明显） |
+| 中 | fallback 使用真实样式 | 把 bold/italic 映射进 `OH_Drawing_FontStyleStruct` | **中偏低**：`GetFallbackFunc` 目前只有 `family + codepoint`，无样式参数；要么改 fontselect 回调签名，要么在 provider 侧另存「最近请求样式」（易错）。`find_font` 打分已能部分纠偏 |
+| 中 | 按语言使用 fallback 组 | 利用 `FontFallbackInfo.language` 在命名/默认组中选型 | **中**：`FontConfigInfo` 已提供 language 字段；难点是 ASS 事件未必有可靠 locale，且空 `groupName` 默认链需改在 `get_fallback` 路径消费，而不仅当别名 |
+| 中 | 若 NDK 增加 `TypefaceGetFamilyName` | 去掉指针反查，简化并提高正确率 | **外部依赖**：实现本身简单，但依赖华为/OH 补 API；在此之前只能维持指针反查 + 静态表 |
+| 低 | 实现 `match_fonts` | 延迟打开罕见字体，缩短启动 | **中高**：provider 回调已有挂钩；工作量在正确延迟 `FT_New_Face`、与已注册 meta/`get_fallback` 一致，回归面较大 |
+| 低 | 原生 Drawing `ASS_Face` 后端 | 仅当出现 FreeType 无法打开的系统字时再做 | **当前低**：`FontGetPathForGlyph` 需 **API 18+**，干净 PathIterator 需 **API 23+**；公开 NDK **无** SFNT `GetTable` 喂 HarfBuzz。目标 API 12 下不现实；仅当真机出现 hvgl 类「选字成功、开 face 失败」再评估 |
 
 ---
 
-## 8. 相关文件
+## 9. 相关文件
 
 | 路径 | 说明 |
 |------|------|
@@ -341,8 +371,8 @@ mindmap
 
 ---
 
-## 9. 小结
+## 10. 小结
 
-ohosfonts 让 libass 在 **无 Fontconfig** 的 OHOS 上，用 Native Drawing **枚举系统字 + FreeType 渲染**，并通过对齐其它平台的 **`get_substitutions` + `get_fallback`**，解决「西文族名找不到」和「拉丁字体无汉字」两类主因。
+ohosfonts 让 libass 在 **无 Fontconfig** 的 OHOS 上，用 Native Drawing **枚举系统字 + FreeType 渲染**，并以 **`get_substitutions` + `get_fallback`**（及 `extended_family`）对齐其它平台：名称别名优先系统 `FontConfigInfo`，缺字形时跨族到 SC/CJK 等。
 
-当前方案在 API 12 真机上已验证可用；主要技术债是 **族名反查脆弱**、**缺字静态表维护成本**，以及未来可能需要的 **按需加载与原生轮廓后端**。名称别名已走系统 `FontConfigInfo`。
+API 12 真机上该策略已可用；主要技术债是 **族名反查脆弱**、**缺字静态表维护成本**，以及未来可能需要的 **按需加载与原生轮廓后端**。
