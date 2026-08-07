@@ -33,6 +33,8 @@ AC_ARG_ENABLE([directwrite], AS_HELP_STRING([--disable-directwrite],
     [disable DirectWrite support (Windows only) @<:@default=check@:>@]))
 AC_ARG_ENABLE([coretext], AS_HELP_STRING([--disable-coretext],
     [disable Core Text support (Apple only) @<:@default=check@:>@]))
+AC_ARG_ENABLE([ohos], AS_HELP_STRING([--disable-ohos],
+    [disable OpenHarmony native_drawing font provider @<:@default=check@:>@]))
 AC_ARG_ENABLE([freetype], AS_HELP_STRING([--disable-freetype],
     [disable FreeType (Apple only; requires Core Text) @<:@default=check@:>@]))
 AC_ARG_ENABLE([libunibreak], AS_HELP_STRING([--disable-libunibreak],
@@ -252,14 +254,41 @@ AS_IF([test "x$enable_directwrite" != xno], [
     ])
 ])
 
+### OpenHarmony native_drawing
+ohos=false
+AS_IF([test "x$enable_ohos" != xno], [
+    AC_MSG_CHECKING([for OpenHarmony native_drawing])
+    AC_COMPILE_IFELSE([
+        AC_LANG_PROGRAM([[
+            #include <native_drawing/drawing_text_font_descriptor.h>
+        ]], [[
+            OH_Drawing_Array *a = OH_Drawing_GetSystemFontFullNamesByType(ALL);
+            (void)a;
+        ]])
+    ], [
+        ohos=true
+        AC_MSG_RESULT([yes])
+        pkg_libs="$pkg_libs -lnative_drawing"
+        LIBS="$LIBS -lnative_drawing"
+        AC_DEFINE(CONFIG_OHOS, 1, [found OpenHarmony native_drawing])
+    ], [
+        ohos=false
+        AC_MSG_RESULT([no])
+        AS_IF([test "x$enable_ohos" = xyes], [
+            AC_MSG_ERROR([OHOS font provider was requested, but native_drawing was not found.])
+        ])
+    ])
+])
+
 ## Require at least one system font provider by default
 AS_IF([test "x$enable_require_system_font_provider" != xno  dnl
         && test "x$fontconfig" != xtrue                     dnl
         && test "x$directwrite" != xtrue                    dnl
-        && test "x$coretext" != xtrue                       ], [
+        && test "x$coretext" != xtrue                       dnl
+        && test "x$ohos" != xtrue                           ], [
     AC_MSG_ERROR(m4_text_wrap(m4_normalize([
             At least one of DirectWrite (Windows-exclusive),
-            Core Text (Apple-exclusive), or Fontconfig is required.
+            CoreText (Apple-exclusive), Fontconfig, or OHOS native_drawing is required.
             If you really want to compile without a system font provider,
             add --disable-require-system-font-provider]),
         [                  ],
@@ -419,6 +448,7 @@ AM_CONDITIONAL([ENABLE_CHECKASM], [test "x$can_asm" = xtrue && test "x$GCC" = xy
 AM_CONDITIONAL([FONTCONFIG], [test "x$fontconfig" = xtrue])
 AM_CONDITIONAL([CORETEXT], [test "x$coretext" = xtrue])
 AM_CONDITIONAL([DIRECTWRITE], [test "x$directwrite" = xtrue])
+AM_CONDITIONAL([OHOS], [test "x$ohos" = xtrue])
 
 AS_IF([test "x$freetype" != xtrue && test "x$coretext" != xtrue], [
     AC_MSG_ERROR([Either FreeType or CoreText is required])

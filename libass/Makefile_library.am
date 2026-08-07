@@ -68,6 +68,11 @@ libass_libass_internal_la_SOURCES += \
     libass/ass_face_coretext.c
 endif
 
+if OHOS
+libass_libass_internal_la_SOURCES += \
+    libass/ass_ohosfonts.h libass/ass_ohosfonts.c
+endif
+
 if FREETYPE
 libass_libass_internal_la_SOURCES += libass/ass_face_ft.c
 endif

@@ -40,6 +40,7 @@ src_aarch64 = files(
 src_fontconfig = files('ass_fontconfig.c')
 src_directwrite = files('ass_directwrite.c')
 src_coretext = files('ass_coretext.c')
+src_ohosfonts = files('ass_ohosfonts.c')
 
 libass_src = files(
     'c/c_be_blur.c',
@@ -82,6 +83,10 @@ endif
 if coretext
     libass_src += src_coretext
     libass_src += files('ass_face_coretext.c')
+endif
+
+if ohos
+    libass_src += src_ohosfonts
 endif
 
 if freetype

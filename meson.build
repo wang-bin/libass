@@ -258,11 +258,36 @@ if get_option('coretext').enabled() and coretext == false
     )
 endif
 
+# OpenHarmony native_drawing font provider
+ohos = false
+if not get_option('ohos').disabled()
+    ohos_snippet = '''
+        #include <native_drawing/drawing_text_font_descriptor.h>
+        int main(void) {
+            OH_Drawing_Array *a = OH_Drawing_GetSystemFontFullNamesByType(ALL);
+            (void)a;
+            return 0;
+        }
+    '''
+    ohos_forced = get_option('ohos').enabled() or cc.get_define('__OHOS__').strip() != ''
+    if ohos_forced or host_machine.system() in ['ohos', 'openharmony']
+        native_drawing_dep = cc.find_library('native_drawing', required: get_option('ohos'))
+        if native_drawing_dep.found() and cc.compiles(ohos_snippet, dependencies: native_drawing_dep)
+            deps += native_drawing_dep
+            conf.set('CONFIG_OHOS', 1)
+            ohos = true
+            font_providers += ['OHOS native_drawing']
+        elif get_option('ohos').enabled()
+            error('OHOS font provider was requested, but native_drawing was not found.')
+        endif
+    endif
+endif
+
 if get_option('require-system-font-provider')
     if font_providers.length() == 0
         error(
             'At least one of DirectWrite (Windows-exclusive), ' +
-            'Core Text (Apple-exclusive), or Fontconfig is required. ' +
+            'CoreText (Apple-exclusive), Fontconfig, or OHOS native_drawing is required. ' +
             'If you really want to compile without a system font ' +
             'provider, set -Drequire-system-font-provider=false',
         )
