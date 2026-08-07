@@ -40,6 +40,7 @@
 #include "ass_face.h"
 #include "ass_fontselect.h"
 #include "ass_library.h"
+#include "ass_string.h"
 #include "ass_utils.h"
 
 /* Min / compile SDK is API 12. Guard only newer Drawing APIs with __builtin_available. */
@@ -71,6 +72,8 @@ static const ASS_FontMapping font_substitutions[] = {
 typedef struct {
     OH_Drawing_FontMgr *font_mgr;
     ASS_Library *library;
+    ASS_FontMapping *substitutions;
+    int n_substitutions;
     size_t n_faces_added;
     size_t n_skip_non_scalable;
     size_t n_open_fail;
@@ -107,15 +110,171 @@ static void destroy_font_ft(void *data)
     free(fd);
 }
 
+static int find_substitution(ProviderPrivate *oh, const char *from)
+{
+    int i;
+
+    if (!oh || !from)
+        return -1;
+
+    for (i = 0; i < oh->n_substitutions; i++) {
+        if (ass_strcasecmp(oh->substitutions[i].from, from) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/*
+ * Add or update a from→to alias.
+ * Returns 1 if the table changed, 0 if skipped, -1 on OOM.
+ * If replace is false and from already exists, keep the existing mapping
+ * (used when seeding static ASS aliases after system config).
+ */
+static int add_alias_mapping(ProviderPrivate *oh, const char *from,
+                             const char *to, bool replace)
+{
+    ASS_FontMapping *new_maps;
+    char *from_copy;
+    char *to_copy;
+    int idx;
+
+    if (!oh || !from || !*from || !to || !*to)
+        return 0;
+    if (ass_strcasecmp(from, to) == 0)
+        return 0;
+
+    idx = find_substitution(oh, from);
+    if (idx >= 0) {
+        if (!replace)
+            return 0;
+        if (ass_strcasecmp(oh->substitutions[idx].to, to) == 0)
+            return 0;
+        to_copy = strdup(to);
+        if (!to_copy)
+            return -1;
+        free((void *) oh->substitutions[idx].to);
+        oh->substitutions[idx].to = to_copy;
+        return 1;
+    }
+
+    from_copy = strdup(from);
+    to_copy = strdup(to);
+    if (!from_copy || !to_copy) {
+        free(from_copy);
+        free(to_copy);
+        return -1;
+    }
+
+    new_maps = realloc(oh->substitutions,
+                       (size_t) (oh->n_substitutions + 1) * sizeof(*new_maps));
+    if (!new_maps) {
+        free(from_copy);
+        free(to_copy);
+        return -1;
+    }
+
+    oh->substitutions = new_maps;
+    oh->substitutions[oh->n_substitutions].from = from_copy;
+    oh->substitutions[oh->n_substitutions].to = to_copy;
+    oh->n_substitutions++;
+    return 1;
+}
+
+static void seed_static_substitutions(ProviderPrivate *oh)
+{
+    int n = sizeof(font_substitutions) / sizeof(font_substitutions[0]);
+    int i;
+
+    for (i = 0; i < n; i++) {
+        /* System FontConfigInfo wins on name clashes. */
+        add_alias_mapping(oh, font_substitutions[i].from,
+                          font_substitutions[i].to, false);
+    }
+}
+
+static void load_system_font_config(ProviderPrivate *oh)
+{
+    OH_Drawing_FontConfigInfo *config = NULL;
+    OH_Drawing_FontConfigInfoErrorCode err = ERROR_FONT_CONFIG_INFO_UNKNOWN;
+    size_t n_alias = 0;
+    size_t n_fb_alias = 0;
+    size_t i;
+    size_t j;
+
+    if (!oh)
+        return;
+
+    config = OH_Drawing_GetSystemFontConfigInfo(&err);
+    if (!config || err != SUCCESS_FONT_CONFIG_INFO) {
+        if (oh->library) {
+            ass_msg(oh->library, MSGL_V,
+                    "ohosfonts: GetSystemFontConfigInfo failed (err=%d)",
+                    (int) err);
+        }
+        if (config)
+            OH_Drawing_DestroySystemFontConfigInfo(config);
+        return;
+    }
+
+    if (config->fontGenericInfoSet) {
+        for (i = 0; i < config->fontGenericInfoSize; i++) {
+            const OH_Drawing_FontGenericInfo *generic =
+                &config->fontGenericInfoSet[i];
+            const char *family = generic->familyName;
+
+            if (!family || !*family || !generic->aliasInfoSet)
+                continue;
+
+            for (j = 0; j < generic->aliasInfoSize; j++) {
+                const OH_Drawing_FontAliasInfo *alias =
+                    &generic->aliasInfoSet[j];
+                /* weight>0 restricts to one face; ASS aliases are name-only. */
+                if (add_alias_mapping(oh, alias->familyName, family, true) > 0)
+                    n_alias++;
+            }
+        }
+    }
+
+    if (config->fallbackGroupSet) {
+        for (i = 0; i < config->fallbackGroupSize; i++) {
+            const OH_Drawing_FontFallbackGroup *group =
+                &config->fallbackGroupSet[i];
+            const char *target;
+
+            /* Null/empty groupName is the default fallback chain, not an alias. */
+            if (!group->groupName || !*group->groupName)
+                continue;
+            if (!group->fallbackInfoSet || !group->fallbackInfoSize)
+                continue;
+
+            target = group->fallbackInfoSet[0].familyName;
+            if (add_alias_mapping(oh, group->groupName, target, true) > 0)
+                n_fb_alias++;
+        }
+    }
+
+    if (oh->library) {
+        ass_msg(oh->library, MSGL_INFO,
+                "ohosfonts: FontConfigInfo: %zu generics, %zu fallback groups, "
+                "%zu alias + %zu named-fallback maps",
+                config->fontGenericInfoSize, config->fallbackGroupSize,
+                n_alias, n_fb_alias);
+    }
+
+    OH_Drawing_DestroySystemFontConfigInfo(config);
+}
+
 static void get_substitutions(void *priv, const char *name,
                               ASS_FontProviderMetaData *meta)
 {
     ProviderPrivate *oh = priv;
-    int n = sizeof(font_substitutions) / sizeof(font_substitutions[0]);
 
-    ass_map_font(font_substitutions, n, name, meta);
+    if (!oh)
+        return;
+
+    ass_map_font(oh->substitutions, oh->n_substitutions, name, meta);
     if (meta->n_fullname && meta->fullnames && meta->fullnames[0] &&
-        oh && oh->library) {
+        oh->library) {
         ass_msg(oh->library, MSGL_V, "ohosfonts: substitute '%s' -> '%s'",
                 name ? name : "(null)", meta->fullnames[0]);
     }
@@ -442,10 +601,17 @@ static char *get_fallback(void *priv, ASS_Library *lib,
 static void destroy_provider(void *priv)
 {
     ProviderPrivate *oh = priv;
+    int i;
+
     if (!oh)
         return;
     if (oh->font_mgr)
         OH_Drawing_FontMgrDestroy(oh->font_mgr);
+    for (i = 0; i < oh->n_substitutions; i++) {
+        free((void *) oh->substitutions[i].from);
+        free((void *) oh->substitutions[i].to);
+    }
+    free(oh->substitutions);
     free(oh);
 }
 
@@ -900,6 +1066,12 @@ ass_ohosfonts_add_provider(ASS_Library *lib, ASS_FontSelector *selector,
         ass_msg(lib, MSGL_V, "ohosfonts: FontMgr ready (%d families)",
                 OH_Drawing_FontMgrGetFamilyCount(oh->font_mgr));
     }
+
+    /* System aliases first; static ASS/CSS maps fill gaps only. */
+    load_system_font_config(oh);
+    seed_static_substitutions(oh);
+    ass_msg(lib, MSGL_V, "ohosfonts: %d substitution mappings ready",
+            oh->n_substitutions);
 
     provider = ass_font_provider_new(selector, &ohosfonts_callbacks, oh);
     if (!provider) {
