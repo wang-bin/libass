@@ -221,6 +221,7 @@ int ass_library_version(void);
  * FONTCONFIG force a Fontconfig based font provider
  * ANDROIDFONTS force an Android fonts.xml based font provider
  * OHOSFONTS force an OpenHarmony native_drawing font provider
+ * ANDROIDNDKFONTS force an Android NDK font provider (API 29+)
  *
  * libass uses the best shaper available by default.
  */
@@ -232,6 +233,7 @@ typedef enum {
     ASS_FONTPROVIDER_DIRECTWRITE,
     ASS_FONTPROVIDER_ANDROIDFONTS,
     ASS_FONTPROVIDER_OHOSFONTS,
+    ASS_FONTPROVIDER_ANDROIDNDKFONTS,
 } ASS_DefaultFontProvider;
 
 typedef enum {

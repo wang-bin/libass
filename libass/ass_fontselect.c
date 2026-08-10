@@ -48,6 +48,7 @@
 #include "ass_coretext.h"
 #include "ass_directwrite.h"
 #include "ass_androidfonts.h"
+#include "ass_androidndkfonts.h"
 #include "ass_ohosfonts.h"
 #include "ass_font.h"
 #include "ass_string.h"
@@ -1166,6 +1167,8 @@ struct font_constructors font_constructors[] = {
     { ASS_FONTPROVIDER_FONTCONFIG,      &ass_fontconfig_add_provider,   "fontconfig"},
 #endif
 #ifdef CONFIG_ANDROID
+    { ASS_FONTPROVIDER_ANDROIDNDKFONTS, &ass_androidndkfonts_add_provider,
+      "androidndkfonts"},
     { ASS_FONTPROVIDER_ANDROIDFONTS,    &ass_androidfonts_add_provider, "androidfonts"},
 #endif
 #ifdef CONFIG_OHOS

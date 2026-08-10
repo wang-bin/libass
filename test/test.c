@@ -202,6 +202,7 @@ char *font_provider_labels[] = {
     [ASS_FONTPROVIDER_DIRECTWRITE]= "DirectWrite",
     [ASS_FONTPROVIDER_ANDROIDFONTS]="Android",
     [ASS_FONTPROVIDER_OHOSFONTS]   ="OHOS",
+    [ASS_FONTPROVIDER_ANDROIDNDKFONTS] = "Android NDK",
 };
 
 static void print_font_providers(ASS_Library *ass_library)
