@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2026
+ * AI participated
  *
  * This file is part of libass.
  *
@@ -621,6 +622,7 @@ static bool get_extra_font_info(FT_Face face, ASS_FontProviderMetaData *info)
     int num_fullname = 0;
     int num_names = FT_Get_Sfnt_Name_Count(face);
     char *fullnames[MAX_FULLNAME];
+    const char *postscript_name;
 
     if (!(face->face_flags & FT_FACE_FLAG_SCALABLE))
         return false;
@@ -643,7 +645,12 @@ static bool get_extra_font_info(FT_Face face, ASS_FontProviderMetaData *info)
         }
     }
 
-    info->postscript_name = (char *) FT_Get_Postscript_Name(face);
+    postscript_name = FT_Get_Postscript_Name(face);
+    if (postscript_name) {
+        info->postscript_name = strdup(postscript_name);
+        if (!info->postscript_name)
+            goto error;
+    }
 
     if (num_fullname) {
         info->fullnames = calloc(num_fullname, sizeof(char *));
@@ -658,6 +665,8 @@ static bool get_extra_font_info(FT_Face face, ASS_FontProviderMetaData *info)
 error:
     for (i = 0; i < num_fullname; i++)
         free(fullnames[i]);
+    free(info->postscript_name);
+    info->postscript_name = NULL;
     free(info->fullnames);
     info->fullnames = NULL;
     info->n_fullname = 0;
@@ -667,6 +676,9 @@ error:
 static void free_extra_font_info(ASS_FontProviderMetaData *meta)
 {
     int i;
+
+    free(meta->postscript_name);
+    meta->postscript_name = NULL;
     for (i = 0; i < meta->n_fullname; i++)
         free(meta->fullnames[i]);
     free(meta->fullnames);
