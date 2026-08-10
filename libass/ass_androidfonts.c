@@ -615,10 +615,22 @@ static void scan_fonts(ASS_Library *lib, ASS_FontProvider *provider,
                 alias_to = strdup(t.attr.value);
             }
         } else if (t.type == XML_TYPE_TEXT_CONTENT) {
+            // Filename comes after <font ...> closes (font_attr_read is already 0).
+            // OEM fonts.xml may indent it on the next line; trim blanks so FT_New_Face
+            // does not see paths like "/system/fonts/\n            Foo.ttf".
+            char *start = t.text.content;
+            while (*start && strchr(XML_BLANKS, *start))
+                start++;
+            char *end = start + strlen(start);
+            while (end > start && strchr(XML_BLANKS, *(end - 1)))
+                end--;
+            if (start == end)
+                continue;
+            *end = '\0';
             if (path)
                 free(path);
             char buf[123];
-            snprintf(buf, sizeof(buf), FONTS_PATH "/%s", t.text.content);
+            snprintf(buf, sizeof(buf), FONTS_PATH "/%s", start);
             path = strdup(buf);
         } else if (t.type == XML_TYPE_EOF) {
             break;
