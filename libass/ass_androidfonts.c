@@ -466,18 +466,33 @@ static void free_extra_font_info(ASS_FontProviderMetaData *meta)
 /************/
 
 static void add_font(ASS_Library *lib, ASS_FontProvider *provider,
-                     ASS_FontProviderMetaData *meta, int index, char *path,
-                     FT_Library ftlibrary)
+                     ASS_FontProviderMetaData *meta, const char *fallback_for,
+                     int index, const char *path, FT_Library ftlibrary)
 {
     int rc;
     FT_Face face;
     FontDataFT *ft;
     ASS_Face *aface;
+    const char *effective_family;
+    char *families[1];
+    ASS_FontProviderMetaData font_meta = *meta;
 
-    if (!meta->families[0]) // TODO: don't skip fonts w/o family?
+    if (!path || !*path)
         return;
 
-    //ALOGD("adding font '%s' @ %s#%d, weight: %d, slant: %d\n", meta->families[0], path, index, meta->weight, meta->slant);
+    // Unnamed families form Android's default fallback chain. Fonts with a
+    // fallbackFor attribute instead extend that named family (usually serif).
+    effective_family = fallback_for && *fallback_for ? fallback_for :
+        meta->families[0] && *meta->families[0] ? meta->families[0] :
+        "sans-serif";
+    families[0] = (char *) effective_family;
+    font_meta.families = families;
+    font_meta.n_family = 1;
+    font_meta.fullnames = NULL;
+    font_meta.n_fullname = 0;
+    font_meta.postscript_name = NULL;
+
+    //ALOGD("adding font '%s' @ %s#%d, weight: %d, slant: %d\n", effective_family, path, index, font_meta.weight, font_meta.slant);
 
     rc = FT_New_Face(ftlibrary, path, index, &face);
     if (rc) {
@@ -485,7 +500,7 @@ static void add_font(ASS_Library *lib, ASS_FontProvider *provider,
         return;
     }
 
-    if (!get_extra_font_info(ftlibrary, face, meta)) {
+    if (!get_extra_font_info(ftlibrary, face, &font_meta)) {
         ALOGE("Error getting metadata for system font at '%s'", path);
         FT_Done_Face(face);
         return;
@@ -495,28 +510,28 @@ static void add_font(ASS_Library *lib, ASS_FontProvider *provider,
     aface = ass_face_ft_open(lib, ftlibrary, path, NULL, index);
     if (!aface) {
         ALOGE("Error creating ASS_Face for system font at '%s'", path);
-        free_extra_font_info(meta);
+        free_extra_font_info(&font_meta);
         return;
     }
 
     ft = calloc(1, sizeof(FontDataFT));
 
     if (ft == NULL) {
-        free_extra_font_info(meta);
+        free_extra_font_info(&font_meta);
         ass_face_done(aface);
         return;
     }
 
     ft->face = aface;
 
-    if (!ass_font_provider_add_font(provider, meta, path, index, ft)) {
+    if (!ass_font_provider_add_font(provider, &font_meta, path, index, ft)) {
         ALOGE("Failed to add system font at '%s'", path);
         destroy_font_ft(ft);
     } else {
         //ALOGD("add font success!\n");
     }
 
-    free_extra_font_info(meta);
+    free_extra_font_info(&font_meta);
 }
 
 static void scan_fonts(ASS_Library *lib, ASS_FontProvider *provider,
@@ -548,16 +563,16 @@ static void scan_fonts(ASS_Library *lib, ASS_FontProvider *provider,
     while (ret == 1 && t.type != XML_TYPE_TAG && t.tag.name[0] != 0);
     if (ret == -1) { ALOGE("xml error: %s\n", xml_error(p)); goto end; }
 
-    int fam_read = 0, font_attr_read = 0, alias_read = 0;
-    char *path, *alias_name, *alias_to;
+    int fam_read = 0, font_attr_read = 0, alias_read = 0, in_font = 0;
+    char *path, *fallback_for, *alias_name, *alias_to;
     int index, alias_weight;
     meta.n_fullname = 0;
     meta.n_family = 1;
     meta.families = malloc(sizeof(char*));
     meta.families[0] = NULL;
     meta.postscript_name = NULL;
-    path = NULL;
-    index = 0;
+    path = fallback_for = alias_name = alias_to = NULL;
+    index = alias_weight = 0;
 
     while (1) {
         ret = xml_next(p, &t);
@@ -573,11 +588,24 @@ static void scan_fonts(ASS_Library *lib, ASS_FontProvider *provider,
                 }
             } else if (!strcmp(t.tag.name, "font")) {
                 if (t.flags & XML_FLAG_OPENING_TAG) {
+                    in_font = 1;
                     font_attr_read = 1;
+                    free(path);
+                    path = NULL;
+                    free(fallback_for);
+                    fallback_for = NULL;
+                    index = 0;
+                    meta.weight = FONT_WEIGHT_MEDIUM;
+                    meta.style_flags = 0;
                 } else {
-                    // lol
                     //meta.width = strstr(path, "Condensed") == NULL ? FONT_WIDTH_NORMAL : FONT_WIDTH_CONDENSED;
-                    add_font(lib, provider, &meta, index, path, ftlib);
+                    add_font(lib, provider, &meta, fallback_for, index, path, ftlib);
+                    in_font = 0;
+                    font_attr_read = 0;
+                    free(path);
+                    path = NULL;
+                    free(fallback_for);
+                    fallback_for = NULL;
                     index = 0;
                 }
             } else if (!strcmp(t.tag.name, "alias")) {
@@ -607,6 +635,9 @@ static void scan_fonts(ASS_Library *lib, ASS_FontProvider *provider,
                 meta.style_flags = !strcmp(t.attr.value, "italic") ? ASS_STYLE_FLAG_ITALIC : 0;
             } else if (font_attr_read && !strcmp(t.attr.key, "index")) {
                 index = atoi(t.attr.value);
+            } else if (font_attr_read && !strcmp(t.attr.key, "fallbackFor")) {
+                free(fallback_for);
+                fallback_for = strdup(t.attr.value);
             } else if (alias_read && !strcmp(t.attr.key, "weight")) {
                 alias_weight = atoi(t.attr.value);
             } else if (alias_read && !strcmp(t.attr.key, "name")) {
@@ -615,6 +646,8 @@ static void scan_fonts(ASS_Library *lib, ASS_FontProvider *provider,
                 alias_to = strdup(t.attr.value);
             }
         } else if (t.type == XML_TYPE_TEXT_CONTENT) {
+            if (!in_font || path)
+                continue;
             // Filename comes after <font ...> closes (font_attr_read is already 0).
             // OEM fonts.xml may indent it on the next line; trim blanks so FT_New_Face
             // does not see paths like "/system/fonts/\n            Foo.ttf".
@@ -644,8 +677,8 @@ static void scan_fonts(ASS_Library *lib, ASS_FontProvider *provider,
     if (meta.families[0])
         free(meta.families[0]);
     free(meta.families);
-    if (path)
-        free(path);
+    free(path);
+    free(fallback_for);
 
 end:
     if (p)
